@@ -391,3 +391,24 @@ async fn kafka_trigger_runs_once_per_record() {
     let ex = jget(&c, &format!("{base}/v1/executions?workflow_id={id}")).await;
     assert_eq!(ex["items"].as_array().unwrap().len(), 3, "{ex}");
 }
+
+/// Throwaway RSA key used only by this test.
+const TEST_RSA_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEogIBAAKCAQEArs14AOW7Qs/TeAo1yacrpx+IOvvnWZfLEcdPwc8YIVRHOLQ4\neGWIhy3WiFTAFYbnf4OixdeBSOptch+QHZl6sk5oEbDk6SYmvd/TZgDG1GNJdPuI\nzWif4igdW5HsBjhF+jOBixJLqGE2oij7HKSRoMUmR4Pw4zTJTCjn+z55vFlY6RSj\nPudCB+970iCds6veV/RkBYySJwjWQqv4c98vpc7+UuM3cuS72nMeWlDKnjm3rSnb\n7rjBd2SUeNird2BWJndGnmNOfvYn5p3DJOkUXmM4TsCYKAS7JKi3kMxSVL6WvfJu\n084/HBjdXD5Iu/bSJZcdMYtfZltmOOo5cdXATQIDAQABAoIBAFK+i0wtcw+kzg7Y\nEm8CtXy2RefZ30D/RA6F4OC2tc7tFIuob8S6Fz8Z+R/uskBebA3l03LAWQAZjDZF\n75O7V6O4zrV1HV6qAxPFNE3oFzZpS1fXS4IkQO6um3sBn46wK5vMrskUn4C0h8aK\nDJgZ5J+MQ1r9/1Sl45WsFWfOQpTfkjH8i5t5a4HNUVZ+OsV0f2lhKftSm23koSo9\nIgr/lvg8L3x/YGABxF3j4bseeY/gX86xu9KxMERrhAgCKJpnk4oxYMMgU3DPx3v4\nxUQvfoMdkqJEN/FjblsucTuPFvCyzB0QwyV76jv7GSNq5xe9AIcBkIfDhLyODW61\n7R2qd2cCgYEA8t0pOsoUzBuk3oJ3rbOM91s2lbI9Ue9fVkmweIT2pH1uisiNEjBN\ntyhNKE6rTu/pDymt3YeFLMnfiE4q5fV6FNpmYzKYqxuY/JxlbNJw5q/yjY368gVg\n35WZnTBLeANLASyahUpI1+ZGSr/gBjFgPoc2c5078vdW/nTkc/UG+McCgYEAuEHj\n6QYEY9Uncna9vjB9/fdYDP70xNYmpn+c0TYB1RO+y6Rjsk44VLkk3NKxagTBjrif\njUN/sKOaPk5eEWOL/G96/WLcsXcNNDy63daMzYkbZXDn08wbEKsShBcU+0/Mk4Bx\nteseLibyCGJhapARGN1m7OnfGbbZYQ36kyYsMksCgYB2v0RlhmFc2zdlxI0X1W7b\nkzHBSAFLiqsm2aj7hKfEDcB7A0xW1F9rar0vNCf21L8ztsFYS+cF2z78upunDLvA\nbnkZj6euIjRPb3j4GH0zjlwecol8xLx1FgSiIvcDmziVPmXfPk8XoXRFIEQ9Qu84\nI4ywQvUI+38Bs83wFKJwCQKBgFE/5OMlXxwyqxFjYOoT8griXfZlGsQNdr+muBzd\nBtPRwCmGVNwUd+yMM8AYPFl2vW9U5C5jnFPk4Kgm4H4kel8XPZGsXYr351+og/I8\noJwloGoL7n5Lm4evGBwdHYhwONK2Ke5BPm61h7bAwxo9avye7Lr9qf5pzdNpWZw3\nkfefAoGAS0fIO4BhItyz9v1UcT1Kwj7wle2s0K9vApvTj1wmEME06n9ob7bLGSzN\n7NIHBzhcJk/ttIShsBv8OekcHlMhlSu7CvGL3hCLL5HhxvzULOJ5wUCvYBfCerVK\nStKtKvXXMv5A6HVvbFienH1tGvaxmE9uHv6cjJeQ4CpM+7zyk5c=\n-----END RSA PRIVATE KEY-----";
+const TEST_RSA_N: &str = "rs14AOW7Qs_TeAo1yacrpx-IOvvnWZfLEcdPwc8YIVRHOLQ4eGWIhy3WiFTAFYbnf4OixdeBSOptch-QHZl6sk5oEbDk6SYmvd_TZgDG1GNJdPuIzWif4igdW5HsBjhF-jOBixJLqGE2oij7HKSRoMUmR4Pw4zTJTCjn-z55vFlY6RSjPudCB-970iCds6veV_RkBYySJwjWQqv4c98vpc7-UuM3cuS72nMeWlDKnjm3rSnb7rjBd2SUeNird2BWJndGnmNOfvYn5p3DJOkUXmM4TsCYKAS7JKi3kMxSVL6WvfJu084_HBjdXD5Iu_bSJZcdMYtfZltmOOo5cdXATQ";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jwt_rs256_tokens_verify_against_a_jwks_endpoint() {
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let jwks = json!({"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":TEST_RSA_N,"e":"AQAB"}]});
+    let idp = serve(axum::Router::new().route("/jwks", axum::routing::get(move || { let j = jwks.clone(); async move { axum::Json(j) } }))).await;
+    let mut st = AppState::new();
+    st.jwt = Some(std::sync::Arc::new(aintegra_api::jwt::Jwt::new(None, Some(format!("{idp}/jwks")), None, None)));
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let sign = |kid: &str, claims: Value| { let mut h = Header::new(Algorithm::RS256); h.kid = Some(kid.into()); encode(&h, &claims, &EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap()).unwrap() };
+    let status = |tok: String| { let r = c.get(format!("{base}/v1/workflows")).header("authorization", format!("Bearer {tok}")); async move { r.send().await.unwrap().status().as_u16() } };
+    assert_eq!(status(sign("k1", json!({"sub":"u1","exp":now+600}))).await, 200);
+    assert_eq!(status(sign("k1", json!({"sub":"u1","exp":now-600}))).await, 401); // expired
+    assert_eq!(status(sign("unknown", json!({"sub":"u1","exp":now+600}))).await, 401); // key id the IdP does not publish
+}
