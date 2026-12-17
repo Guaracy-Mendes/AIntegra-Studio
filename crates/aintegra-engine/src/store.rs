@@ -99,6 +99,16 @@ impl RunStore {
         if !ids.is_empty() { if let Some(p) = self.p() { p.purge(&ids); } }
         ids
     }
+    /// Erase one finished execution with its tasks (right-to-erasure). Running executions are refused.
+    pub fn remove_finished(&self, id: &str) -> Result<bool, ()> {
+        {
+            let mut g = self.inner.write().unwrap();
+            match g.execs.get(id) { None => return Ok(false), Some(e) if e.status == ExecStatus::Running => return Err(()), _ => {} }
+            g.execs.remove(id); g.tasks.remove(id); g.order.retain(|i| i != id);
+        }
+        if let Some(p) = self.p() { p.purge(&[id.to_string()]); }
+        Ok(true)
+    }
     pub fn put_task(&self, t: TaskRun) { if let Some(p) = self.p() { p.task(&t); } self.inner.write().unwrap().tasks.entry(t.execution_id.clone()).or_default().push(t); }
     pub fn update_task(&self, exec_id: &str, id: &str, f: impl FnOnce(&mut TaskRun)) {
         let r = { let mut g = self.inner.write().unwrap(); g.tasks.get_mut(exec_id).and_then(|v| v.iter_mut().find(|t| t.id == id)).map(|t| { f(t); t.clone() }) };

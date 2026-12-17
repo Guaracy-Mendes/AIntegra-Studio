@@ -137,6 +137,9 @@ impl Engine {
         ids.len()
     }
 
+    /// Erase a finished execution everywhere (memory, events, database). `Err` when it is still running.
+    pub fn erase(&self, id: &str) -> Result<bool, ()> { let r = self.store.remove_finished(id)?; if r { self.hub.remove(id); } Ok(r) }
+
     /// Request cancellation; running tasks are aborted at the next await point.
     pub fn cancel(&self, execution_id: &str) -> bool {
         self.cancels.lock().unwrap().get(execution_id).map(|tx| tx.send(true).is_ok()).unwrap_or(false)

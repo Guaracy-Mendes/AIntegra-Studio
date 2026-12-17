@@ -75,6 +75,8 @@ Pages: workflows list, designer (React Flow canvas, agent palette, config window
 executions (live task tree + streamed log, step replay), API catalog (OpenAPI upload, versions, mock data),
 variables (secure values, audited reveal), deployments (version → environment, change summary, Camel bundle).
 
+- `DELETE /v1/executions/{id}` (admin) erases a finished execution, its tasks and events (right to erasure); audited.
+
 ## Status
 
 Working today: the engine (control flow, retries, timeouts, mocks, schema checks), 60+ agent types, Postgres persistence, the

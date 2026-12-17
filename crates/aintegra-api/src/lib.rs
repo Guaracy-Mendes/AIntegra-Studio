@@ -110,6 +110,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/executions/{id}/stream", get(exec_events_stream))
         .route("/v1/executions/{id}/cancel", post(cancel_exec))
         .route("/v1/executions/{id}/rerun", post(rerun_exec))
+        .route("/v1/executions/{id}", axum::routing::delete(erase_exec))
         .route("/hooks/{*path}", axum::routing::any(ingress))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
@@ -508,6 +509,15 @@ async fn rerun_exec(State(s): State<AppState>, Path(id): Path<String>) -> R<(Sta
     Ok((StatusCode::ACCEPTED, Json(json!({"execution_id": started.execution_id, "rerun_of": id, "status": "running"}))))
 }
 
+/// Right to erasure: removes the execution's payloads, task runs and events. Admin only; recorded in the audit log.
+async fn erase_exec(State(s): State<AppState>, Path(id): Path<String>) -> R<StatusCode> {
+    match s.engine.erase(&id) {
+        Ok(true) => { s.db.inner.write().unwrap().audit("execution.erase", &id); Ok(StatusCode::NO_CONTENT) }
+        Ok(false) => Err(ApiError::not_found("execution")),
+        Err(()) => Err(ApiError::new(StatusCode::CONFLICT, "CONFLICT", "the execution is still running; cancel it first")),
+    }
+}
+
 async fn cancel_exec(State(s): State<AppState>, Path(id): Path<String>) -> R {
     s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?;
     Ok(Json(json!({"cancelled": s.engine.cancel(&id)})))
@@ -623,7 +633,7 @@ async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum
     let Some(role) = role else { return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid API token").into_response() };
     let path = req.uri().path();
     let read = req.method() == Method::GET || (req.method() == Method::POST && path.ends_with("/validate"));
-    let admin_only = path.ends_with("/reveal") || path.ends_with("/deploy") || path == "/v1/audit";
+    let admin_only = path.ends_with("/reveal") || path.ends_with("/deploy") || path == "/v1/audit" || (req.method() == Method::DELETE && path.starts_with("/v1/executions/"));
     let need = if admin_only { Role::Admin } else if read { Role::Viewer } else { Role::Editor };
     if role < need { return ApiError::new(StatusCode::FORBIDDEN, "FORBIDDEN", format!("this action needs the {} role", if need == Role::Admin { "admin" } else { "editor" })).into_response(); }
     ACTOR.scope(actor, next.run(req)).await

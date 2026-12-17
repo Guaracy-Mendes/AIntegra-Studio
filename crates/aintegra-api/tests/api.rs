@@ -572,3 +572,23 @@ async fn manual_runs_can_pick_the_environment() {
     assert_eq!(run(None).await["output"]["x"], "g");
     assert_eq!(run(Some("test")).await["output"]["x"], "t");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn erasing_an_execution_removes_it_and_needs_admin() {
+    let mut st = AppState::new();
+    st.tokens = std::sync::Arc::new(vec![("e".into(), aintegra_api::Role::Editor, "te".into()), ("a".into(), aintegra_api::Role::Admin, "ta".into())]);
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let with = |t: &str| { let mut h = reqwest::header::HeaderMap::new(); h.insert("authorization", format!("Bearer {t}").parse().unwrap()); reqwest::Client::builder().default_headers(h).build().unwrap() };
+    let (ed, ad) = (with("te"), with("ta"));
+    let (_, w) = jsend(&ed, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"pii","nodes":[{"id":"t","type":"trigger.manual"}]})).await;
+    let wid = w["summary"]["id"].as_str().unwrap();
+    let (_, r) = jsend(&ed, reqwest::Method::POST, &format!("{base}/v1/workflows/{wid}/run"), json!({"body":{"ssn":"123"}})).await;
+    let eid = r["execution_id"].as_str().unwrap();
+    assert_eq!(ed.delete(format!("{base}/v1/executions/{eid}")).send().await.unwrap().status().as_u16(), 403);
+    assert_eq!(ad.delete(format!("{base}/v1/executions/{eid}")).send().await.unwrap().status().as_u16(), 204);
+    assert_eq!(ad.get(format!("{base}/v1/executions/{eid}")).send().await.unwrap().status().as_u16(), 404);
+    assert_eq!(ad.delete(format!("{base}/v1/executions/{eid}")).send().await.unwrap().status().as_u16(), 404);
+    assert!(jget(&ad, &format!("{base}/v1/audit")).await.to_string().contains("execution.erase"));
+    let _ = c;
+}
