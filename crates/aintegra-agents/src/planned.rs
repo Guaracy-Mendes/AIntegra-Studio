@@ -5,7 +5,7 @@ use aintegra_agent_sdk::{AgentDescriptor, Registry};
 const PLANNED: &[(&str, &str, &str, bool)] = &[
     ("trigger.kafka", "Kafka consumer", "Triggers", true), 
     
-    ("db.jdbc", "JDBC", "Connectors", true), ("mongo", "MongoDB", "Connectors", true), 
+    ("db.jdbc", "JDBC", "Connectors", true), 
     ("jms", "ActiveMQ / JMS", "Connectors", true), ("ftp", "FTP / FTPS / SFTP", "Connectors", true),
     
     ("grpc", "gRPC", "Connectors", false), ("ldap", "LDAP", "Connectors", true),

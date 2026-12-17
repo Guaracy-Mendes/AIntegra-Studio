@@ -4,6 +4,7 @@ pub mod aws;
 pub mod data;
 pub mod db;
 pub mod flow;
+pub mod mongo;
 pub mod format;
 pub mod http;
 pub mod planned;
@@ -28,6 +29,7 @@ pub fn default_registry() -> Registry {
     webapis::register(&mut r);
     preset::register(&mut r);
     aws::register(&mut r);
+    mongo::register(&mut r);
     rag::register(&mut r);
     planned::declare_all(&mut r);
     r
