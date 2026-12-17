@@ -3,14 +3,18 @@ import { Workflows } from './pages/Workflows'
 import { Designer } from './pages/Designer'
 import { Executions } from './pages/Executions'
 import { Catalog } from './pages/Catalog'
+import { Variables } from './pages/Variables'
+import { Deployments } from './pages/Deployments'
 
-export type Route = { page: 'workflows' } | { page: 'designer'; id: string } | { page: 'executions'; id?: string } | { page: 'catalog' }
+export type Route = { page: 'workflows' } | { page: 'designer'; id: string } | { page: 'executions'; id?: string } | { page: 'catalog' } | { page: 'variables' } | { page: 'deployments' }
 
 function parse(hash: string): Route {
   const p = hash.replace(/^#\/?/, '').split('/')
   if (p[0] === 'designer' && p[1]) return { page: 'designer', id: p[1] }
   if (p[0] === 'executions') return { page: 'executions', id: p[1] }
   if (p[0] === 'catalog') return { page: 'catalog' }
+  if (p[0] === 'variables') return { page: 'variables' }
+  if (p[0] === 'deployments') return { page: 'deployments' }
   return { page: 'workflows' }
 }
 export const go = (path: string) => { location.hash = '#/' + path }
@@ -23,13 +27,15 @@ export function App() {
     <div className="app">
       <header>
         <img src="/logo-mark.png" alt="" className="logo" /><b>AIntegra</b><span className="studio">Studio</span>
-        <nav>{nav('workflows', 'Workflows')}{nav('executions', 'Executions')}{nav('catalog', 'API catalog')}</nav>
+        <nav>{nav('workflows', 'Workflows')}{nav('executions', 'Executions')}{nav('catalog', 'API catalog')}{nav('variables', 'Variables')}{nav('deployments', 'Deployments')}</nav>
       </header>
       <main>
         {route.page === 'workflows' && <Workflows />}
         {route.page === 'designer' && <Designer key={route.id} id={route.id} />}
         {route.page === 'executions' && <Executions id={route.id} />}
         {route.page === 'catalog' && <Catalog />}
+        {route.page === 'variables' && <Variables />}
+        {route.page === 'deployments' && <Deployments />}
       </main>
     </div>
   )

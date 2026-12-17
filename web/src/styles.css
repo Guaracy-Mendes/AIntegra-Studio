@@ -52,3 +52,6 @@ pre{background:#f6f7fa;border:1px solid var(--line);border-radius:6px;padding:8p
 .tasks tr{cursor:pointer}.tasks tr.on{background:#fff8f3}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;background:#adb5bd}.dot.succeeded{background:var(--ok)}.dot.failed{background:var(--bad)}.dot.running{background:#1c7ed6}
 .log{background:#10131c;color:#d6dae6;border-radius:8px;padding:8px;height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace}
 .ln{white-space:pre-wrap;word-break:break-word}.ln .muted{color:#7d849a}.ln i{color:#8aa4ff;font-style:normal}.ln.ERROR{color:#ff8787}.ln.WARN{color:#ffd43b}.ln.DEBUG{color:#868e96}
+.form{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}.form input{min-width:140px}.acts{white-space:nowrap;text-align:right}.acts button{margin-left:6px}
+code{font:12px ui-monospace,Menlo,monospace;background:#edf0f7;padding:1px 5px;border-radius:4px}.card .form{margin:0}
+.play input[type=range]{flex:1;accent-color:var(--accent)}.dot.queued{background:#dee2e6}

@@ -1,0 +1,29 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env: { POSTGRES_USER: aintegra, POSTGRES_PASSWORD: aintegra, POSTGRES_DB: aintegra }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U aintegra" --health-interval 5s --health-retries 10
+    env:
+      AINTEGRA_TEST_DATABASE_URL: postgres://aintegra:aintegra@localhost:5432/aintegra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+        working-directory: web
+      - run: npm run build
+        working-directory: web

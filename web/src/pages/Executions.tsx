@@ -34,6 +34,8 @@ function Detail({ id }: { id: string }) {
   const [tasks, setTasks] = useState<TaskRun[]>([])
   const [events, setEvents] = useState<ExecEvent[]>([])
   const [sel, setSel] = useState<string | null>(null)
+  const [at, setAt] = useState<number | null>(null) // playback position in ms; null = live/all
+  const [playing, setPlaying] = useState(false)
   const logRef = useRef<HTMLDivElement>(null)
   const refresh = () => Promise.all([api.get('/v1/executions/' + id), api.get(`/v1/executions/${id}/tasks`)]).then(([e, t]) => { setEx(e); setTasks(t.items) })
   useEffect(() => {
@@ -55,8 +57,17 @@ function Detail({ id }: { id: string }) {
     const walk = (parent: string | null, depth: number) => tasks.filter(t => t.parent_id === parent).forEach(t => { out.push({ t, depth }); walk(t.id, depth + 1) })
     walk(null, 0); return out
   }, [tasks])
+  const t0 = events.length ? new Date(events[0].ts).getTime() : 0
+  const total = Math.max(1, ex?.duration_ms ?? (events.length ? new Date(events[events.length - 1].ts).getTime() - t0 : 1))
+  useEffect(() => {
+    if (!playing) return
+    const h = window.setInterval(() => setAt(a => { const n = (a ?? 0) + Math.max(1, total / 60); if (n >= total) { setPlaying(false); return total } return n }), 50)
+    return () => clearInterval(h)
+  }, [playing, total])
+  const state = (t: TaskRun) => at == null ? t.status : (t.offset_ms ?? 0) > at ? 'queued' : (t.offset_ms ?? 0) + (t.duration_ms ?? 0) > at ? 'running' : t.status
   const cur = tasks.find(t => t.id === sel)
-  const shown = sel ? events.filter(e => e.task_run_id === sel) : events
+  const visible = at == null ? events : events.filter(e => new Date(e.ts).getTime() - t0 <= at)
+  const shown = sel ? visible.filter(e => e.task_run_id === sel) : visible
   const cancel = () => api.post(`/v1/executions/${id}/cancel`)
 
   if (!ex) return <p className="muted">Loading…</p>
@@ -65,13 +76,19 @@ function Detail({ id }: { id: string }) {
       <div className="row"><h2>{ex.workflow_name}</h2><span className={'badge ' + ex.status}>{ex.status}</span><span className="muted">v{ex.version} · {ex.env} · {ex.trigger}</span>
         <span className="grow" />{ex.status === 'running' && <button className="danger" onClick={cancel}>Cancel</button>}</div>
       {ex.error && <p className="error">{ex.error.code}: {ex.error.message}</p>}
+      <div className="row play">
+        <button onClick={() => { if (at == null || at >= total) setAt(0); setPlaying(p => !p) }}>{playing ? 'Pause' : 'Replay'}</button>
+        <input type="range" min={0} max={total} step={1} value={at ?? total} onChange={e => { setPlaying(false); setAt(+e.target.value) }} />
+        <span className="muted">{Math.round(at ?? total)} / {total} ms</span>
+        {at != null && <button onClick={() => { setPlaying(false); setAt(null) }}>Show all</button>}
+      </div>
       <div className="cols">
         <div>
           <h3>Tasks</h3>
           <table className="tasks"><tbody>
             {ordered.map(({ t, depth }) => (
               <tr key={t.id} className={t.id === sel ? 'on' : ''} onClick={() => setSel(t.id === sel ? null : t.id)}>
-                <td style={{ paddingLeft: 8 + depth * 16 }}><span className={'dot ' + t.status} />{t.label}{t.iteration != null && <span className="muted"> #{t.iteration + 1}</span>}{t.is_mock && <span className="chip">mock</span>}</td>
+                <td style={{ paddingLeft: 8 + depth * 16 }}><span className={'dot ' + state(t)} />{t.label}{t.iteration != null && <span className="muted"> #{t.iteration + 1}</span>}{t.is_mock && <span className="chip">mock</span>}</td>
                 <td className="muted">{t.agent_type}</td><td className="muted">{t.attempt > 1 ? `${t.attempt} tries · ` : ''}{t.duration_ms ?? '…'} ms</td></tr>))}
           </tbody></table>
           {cur && <div className="io"><h3>{cur.label}</h3>

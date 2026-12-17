@@ -13,6 +13,7 @@ Agentic integration platform (iPaaS). Every workflow task is an agent exchanging
   - `aintegra-agents` format / data / http / flow / ai agents (more connectors declared, not yet implemented)
   - `aintegra-engine` graph executor: decision, loop, try/catch/finally, parallel, retry, timeout, mocks, cancel, ordered events
   - `aintegra-catalog` OpenAPI import, version diff (breaking changes), mock data, `api.catalog` agent
+  - `aintegra-camel` Camel YAML-DSL route bundle export (control flow → EIPs, agents → `aintegra:` component)
   - `aintegra-api` axum REST + SSE + webhook ingress
 - `schemas/` generated JSON Schemas / agent catalog; `db/migrations/` Postgres schema (not wired yet — stores are in-memory)
 
@@ -45,7 +46,8 @@ generated `.aintegra-master.key` — back it up).
     cd web && npm run dev                       # or Vite dev server with a proxy to the API on :8080
 
 Pages: workflows list, designer (React Flow canvas, agent palette, config window, validate/publish/run),
-executions (live task tree + streamed log), API catalog (OpenAPI upload, versions, mock data).
+executions (live task tree + streamed log, step replay), API catalog (OpenAPI upload, versions, mock data),
+variables (secure values, audited reveal), deployments (version → environment, change summary, Camel bundle).
 
 ## Status
 
