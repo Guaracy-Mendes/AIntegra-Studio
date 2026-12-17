@@ -1,8 +1,23 @@
 use aintegra_api::{app, AppState};
 use tower_http::services::{ServeDir, ServeFile};
 
+/// `aintegra-api --healthcheck`: exit 0 when the local server answers /healthz (used by the container HEALTHCHECK).
+async fn healthcheck() -> ! {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = std::env::var("AINTEGRA_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into()).replace("0.0.0.0", "127.0.0.1");
+    let ok = async {
+        let mut s = tokio::net::TcpStream::connect(&addr).await.ok()?;
+        s.write_all(b"GET /healthz HTTP/1.0\r\n\r\n").await.ok()?;
+        let mut b = String::new();
+        s.read_to_string(&mut b).await.ok()?;
+        b.starts_with("HTTP/1.0 200").then_some(()).or_else(|| b.starts_with("HTTP/1.1 200").then_some(()))
+    };
+    std::process::exit(if tokio::time::timeout(std::time::Duration::from_secs(3), ok).await.ok().flatten().is_some() { 0 } else { 1 });
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|a| a == "--healthcheck") { healthcheck().await; }
     tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into())).init();
     let addr = std::env::var("AINTEGRA_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;

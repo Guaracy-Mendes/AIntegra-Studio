@@ -1,0 +1,6 @@
+target
+web/node_modules
+web/dist
+camel-runtime/target
+.git
+.aintegra-master.key
