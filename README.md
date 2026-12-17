@@ -42,7 +42,10 @@ generated `.aintegra-master.key` — back it up).
 
 ## Security
 
-Set `AINTEGRA_API_TOKEN` to require `Authorization: Bearer <token>` on `/v1/*` (the UI asks for it once). Webhook ingress
+`AINTEGRA_TOKENS="alice:admin:tok1,bob:editor:tok2,carol:viewer:tok3"` adds role-based tokens (viewer = read-only, editor = change and run,
+admin = also reveal secrets, deploy, audit log). `/metrics` exposes Prometheus counters.
+
+Set `AINTEGRA_API_TOKEN` (admin) to require `Authorization: Bearer <token>` on `/v1/*` (the UI asks for it once). Webhook ingress
 (`/hooks/*`) and `/healthz` stay open; webhooks are expected to carry their own authentication.
 
 ## Web UI

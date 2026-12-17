@@ -193,3 +193,32 @@ async fn api_token_protects_management_api_but_not_health() {
     assert_eq!(c.get(format!("{base}/v1/workflows?token=s3cret-token")).send().await.unwrap().status(), 200);
     assert_eq!(c.post(format!("{base}/hooks/none")).send().await.unwrap().status(), 404); // ingress is not behind the token
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_limit_what_a_token_can_do() {
+    let mut st = AppState::new();
+    st.tokens = std::sync::Arc::new(vec![("v".into(), aintegra_api::Role::Viewer, "tv".into()), ("e".into(), aintegra_api::Role::Editor, "te".into()), ("a".into(), aintegra_api::Role::Admin, "ta".into())]);
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let call = |m: reqwest::Method, path: &str, tok: &str| { let r = c.request(m, format!("{base}{path}")).header("authorization", format!("Bearer {tok}")).header("content-type", "application/json").body("{}"); async move { r.send().await.unwrap().status().as_u16() } };
+    assert_eq!(call(reqwest::Method::GET, "/v1/workflows", "tv").await, 200);
+    assert_eq!(call(reqwest::Method::POST, "/v1/workflows", "tv").await, 403);
+    assert_eq!(call(reqwest::Method::POST, "/v1/workflows", "te").await, 400); // allowed: fails on the empty body, not on the role
+    assert_eq!(call(reqwest::Method::POST, "/v1/variables/x/reveal", "te").await, 403);
+    assert_eq!(call(reqwest::Method::POST, "/v1/variables/x/reveal", "ta").await, 404);
+    assert_eq!(call(reqwest::Method::GET, "/v1/audit", "te").await, 403);
+    assert_eq!(call(reqwest::Method::GET, "/v1/audit", "ta").await, 200);
+    assert_eq!(call(reqwest::Method::GET, "/v1/workflows", "bad").await, 401);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_endpoint_exposes_execution_counts() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"Metered \"wf\"","nodes":[{"id":"t","type":"trigger.manual"}]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    for _ in 0..2 { jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"body":{}})).await; }
+    let m = c.get(format!("{base}/metrics")).send().await.unwrap().text().await.unwrap();
+    assert!(m.contains(r#"aintegra_executions_total{workflow="Metered \"wf\"",status="succeeded"} 2"#), "{m}");
+    assert!(m.contains("aintegra_workflows 1"));
+}

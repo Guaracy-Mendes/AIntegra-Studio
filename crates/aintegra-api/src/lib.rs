@@ -23,14 +23,29 @@ use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Clone)]
 pub struct AppState { pub engine: Engine, pub db: Arc<Db>, /// When set, `/v1/*` requires `Authorization: Bearer <token>` (or `?token=` for EventSource).
-    pub api_token: Option<Arc<String>> }
+    pub api_token: Option<Arc<String>>,
+    /// Extra tokens with roles: `AINTEGRA_TOKENS="name:role:token,…"`, role = admin | editor | viewer.
+    pub tokens: Arc<Vec<(String, Role, String)>> }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role { Viewer, Editor, Admin }
+
+fn parse_tokens(spec: &str) -> Vec<(String, Role, String)> {
+    spec.split(',').filter_map(|e| {
+        let mut p = e.trim().splitn(3, ':');
+        let (n, r, t) = (p.next()?, p.next()?, p.next()?);
+        let role = match r { "admin" => Role::Admin, "editor" => Role::Editor, "viewer" => Role::Viewer, _ => return None };
+        (!t.is_empty()).then(|| (n.to_string(), role, t.to_string()))
+    }).collect()
+}
 
 impl AppState {
     pub fn new() -> Self {
         let db = Arc::new(Db::default());
         let mut reg = aintegra_agents::default_registry();
         reg.register(aintegra_catalog::ApiCatalogAgent(db.clone()));
-        Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new) }
+        Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new),
+               tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()) }
     }
 }
 impl Default for AppState { fn default() -> Self { Self::new() } }
@@ -49,6 +64,7 @@ type R<T = Json<Value>> = Result<T, ApiError>;
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})) }))
+        .route("/metrics", get(metrics))
         .route("/v1/agents", get(agents))
         .route("/v1/schemas/envelope", get(|| async { Json(serde_json::to_value(schemars::schema_for!(Envelope)).unwrap()) }))
         .route("/v1/workflows", get(list_workflows).post(create_workflow))
@@ -475,14 +491,41 @@ async fn deployment_bundle(State(s): State<AppState>, Path(id): Path<String>) ->
 }
 
 /// Bearer-token gate for the management API. Webhook ingress, health and the static UI stay open
-/// (webhooks carry their own trigger authentication).
+/// (webhooks carry their own trigger authentication). Roles: viewer = read-only, editor = may change
+/// workflows/catalogs/variables and run, admin = also reveal secrets, deploy and read the audit log.
 async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let Some(tok) = &s.api_token else { return next.run(req).await };
+    if s.api_token.is_none() && s.tokens.is_empty() { return next.run(req).await; }
     if !req.uri().path().starts_with("/v1/") { return next.run(req).await; }
     let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::to_owned);
     let query = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")).map(str::to_owned));
     let given = bearer.or(query).unwrap_or_default();
-    // constant-time comparison
-    let ok = given.len() == tok.len() && given.bytes().zip(tok.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
-    if ok { next.run(req).await } else { ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid API token").into_response() }
+    let eq = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0; // constant time
+    let mut role = s.api_token.as_ref().filter(|t| eq(&given, t)).map(|_| Role::Admin);
+    for (_, r, t) in s.tokens.iter() { if eq(&given, t) { role = Some(role.map_or(*r, |x| x.max(*r))); } }
+    let Some(role) = role else { return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid API token").into_response() };
+    let path = req.uri().path();
+    let read = req.method() == Method::GET || (req.method() == Method::POST && path.ends_with("/validate"));
+    let admin_only = path.ends_with("/reveal") || path.ends_with("/deploy") || path == "/v1/audit";
+    let need = if admin_only { Role::Admin } else if read { Role::Viewer } else { Role::Editor };
+    if role < need { return ApiError::new(StatusCode::FORBIDDEN, "FORBIDDEN", format!("this action needs the {} role", if need == Role::Admin { "admin" } else { "editor" })).into_response(); }
+    next.run(req).await
+}
+
+/// Prometheus text exposition, computed from the run store on scrape.
+async fn metrics(State(s): State<AppState>) -> impl IntoResponse {
+    let execs = s.engine.store.list_execs(|_| true, usize::MAX);
+    let mut by: std::collections::BTreeMap<(String, String), (u64, u64)> = Default::default();
+    for e in &execs {
+        let st = serde_json::to_value(e.status).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        let c = by.entry((e.workflow_name.clone(), st)).or_default();
+        c.0 += 1; c.1 += e.duration_ms.unwrap_or(0);
+    }
+    let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::from("# HELP aintegra_executions_total Executions by workflow and status.\n# TYPE aintegra_executions_total counter\n");
+    for ((w, st), (n, _)) in &by { out += &format!("aintegra_executions_total{{workflow=\"{}\",status=\"{st}\"}} {n}\n", esc(w)); }
+    out += "# HELP aintegra_execution_duration_ms_sum Total execution time in milliseconds.\n# TYPE aintegra_execution_duration_ms_sum counter\n";
+    for ((w, st), (_, ms)) in &by { out += &format!("aintegra_execution_duration_ms_sum{{workflow=\"{}\",status=\"{st}\"}} {ms}\n", esc(w)); }
+    let g = s.db.inner.read().unwrap();
+    out += &format!("# TYPE aintegra_workflows gauge\naintegra_workflows {}\n# TYPE aintegra_active_deployments gauge\naintegra_active_deployments {}\n", g.workflows.len(), g.deployments.iter().filter(|d| d.status == "active").count());
+    ([("content-type", "text/plain; version=0.0.4")], out)
 }
