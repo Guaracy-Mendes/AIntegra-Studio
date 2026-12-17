@@ -153,6 +153,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sasl_scram_authentication() {
+        let Ok(b) = std::env::var("AINTEGRA_TEST_KAFKA_SCRAM") else { eprintln!("skipped: no AINTEGRA_TEST_KAFKA_SCRAM"); return };
+        let e = || Envelope::new("e", json!(null));
+        for mech in ["SCRAM-SHA-256", "SCRAM-SHA-512"] {
+            let topic = format!("sc-{}", aintegra_core::new_id("k"));
+            let good = json!({"brokers": b, "topic": topic, "value": {"m": mech}, "sasl_username": "demo", "sasl_password": "demopass", "sasl_mechanism": mech});
+            assert_eq!(Produce.execute(&ctx(good.clone()), e()).await.unwrap().body["offset"], 0, "{mech}");
+            let mut read = good.clone(); read["offset"] = json!("earliest");
+            assert_eq!(Consume.execute(&ctx(read), e()).await.unwrap().body["records"][0]["value"], json!({"m": mech}));
+            let mut bad = good; bad["sasl_password"] = json!("wrong");
+            assert!(Produce.execute(&ctx(bad), e()).await.is_err(), "{mech} accepted a wrong password");
+        }
+    }
+
+    #[tokio::test]
     async fn unreachable_broker_is_retryable() {
         let e = Produce.execute(&ctx(json!({"brokers": "127.0.0.1:1", "topic": "x", "value": 1})), Envelope::new("e", json!(null))).await.unwrap_err();
         assert!(e.retryable, "{e:?}");
