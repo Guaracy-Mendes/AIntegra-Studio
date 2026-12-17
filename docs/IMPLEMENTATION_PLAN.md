@@ -252,3 +252,18 @@ Code + tests + docs; schema/OpenAPI updated; accessibility checked (UI); telemet
 4. Run Spikes A–D; record go/no-go.
 5. Draft DB migration v1 (tenant, project, workflow, workflow_version, execution, task_run, task_event).
 6. Sketch designer UX (palette, task panel, execution viewer) for design review.
+
+---
+
+## Progress log
+
+| Area | State |
+|---|---|
+| Task 0 — HTML mockup | Done (`mockup/`) |
+| Phase 0 — contracts | Envelope, error shape, events, expression grammar, agent SDK, JSON Schemas (`schemas/`) |
+| Phase 1 — walking skeleton | Done: engine (decision/loop/try/parallel, retry, timeout, mocks, cancel, ordered events), agents (format, data, http, flow, ai, JSONata transform, PostgreSQL), REST + SSE API, webhook ingress, scheduler, 1.4k exec/s in-memory |
+| Persistence | PostgreSQL write-behind + startup restore, AES-256-GCM secure variables |
+| API catalog | OpenAPI import, versions, breaking-change diff, mock data, `api.catalog` agent |
+| Deployment | Immutable versions, per-env deployments, Camel YAML route bundle export (runtime not built) |
+| Web UI | Workflows, designer, executions (live + replay), catalog, variables, deployments |
+| Not started | Camel runtime (JVM) + gRPC bridge, Monaco (offline), RBAC/OIDC, Kafka/RabbitMQ/Redis/etc. connectors, `ai.agent`/RAG, OpenTelemetry |
