@@ -148,3 +148,16 @@ async fn catalog_upload_versions_diff_mock_and_agent() {
     assert_eq!(run["status"], "succeeded", "{run}");
     assert_eq!(run["output"]["id"], 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deployment_bundle_is_a_camel_route() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"Bundle me","nodes":[{"id":"t","type":"trigger.webhook","config":{"path":"/b"}},{"id":"m","type":"data.map","config":{}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    let (_, d) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"prod"})).await;
+    let b = jget(&c, &format!("{base}/v1/deployments/{}/bundle", d["id"].as_str().unwrap())).await;
+    assert_eq!(b["hash"], d["route_bundle_hash"]);
+    assert!(b["files"][0]["content"].as_str().unwrap().contains("platform-http:/b"));
+}

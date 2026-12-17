@@ -58,6 +58,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/workflows/{id}/run", post(run_workflow))
         .route("/v1/workflows/{id}/deploy", post(deploy))
         .route("/v1/deployments", get(list_deployments))
+        .route("/v1/deployments/{id}/bundle", get(deployment_bundle))
         .route("/v1/catalogs", get(list_catalogs).post(upload_catalog))
         .route("/v1/catalogs/{id}", get(get_catalog))
         .route("/v1/catalogs/{id}/diff", get(diff_catalog))
@@ -300,7 +301,7 @@ fn dev() -> String { "dev".into() }
 
 async fn deploy(State(s): State<AppState>, Path(id): Path<String>, Json(q): Json<DeployReq>) -> R<(StatusCode, Json<Value>)> {
     let (doc, _) = load_doc(&s, &id, Some(q.version))?;
-    let hash = content_hash(&doc);
+    let hash = aintegra_camel::export_bundle(&parse_wf(&doc)?, q.version, &q.env).hash;
     let mut g = s.db.inner.write().unwrap();
     // one active deployment per workflow and environment
     for d in g.deployments.iter_mut().filter(|d| d.workflow_id == id && d.env == q.env) { d.status = "superseded".into(); }
@@ -460,4 +461,12 @@ async fn mock_operation(State(s): State<AppState>, Path((id, op)): Path<(String,
     let o = v.catalog.operation(&op).ok_or_else(|| ApiError::not_found("operation"))?;
     let resp = o.responses.iter().find(|(c, _)| c.starts_with('2')).map(|(_, sc)| aintegra_catalog::mock_from_schema(sc)).unwrap_or(Value::Null);
     Ok(Json(json!({"request": o.request_body.as_ref().map(aintegra_catalog::mock_from_schema), "response": resp})))
+}
+
+/// The Camel YAML-DSL route and manifest for a deployment (what the Camel runtime loads).
+async fn deployment_bundle(State(s): State<AppState>, Path(id): Path<String>) -> R {
+    let dep = s.db.inner.read().unwrap().deployments.iter().find(|d| d.id == id).cloned().ok_or_else(|| ApiError::not_found("deployment"))?;
+    let (doc, _) = load_doc(&s, &dep.workflow_id, Some(dep.version))?;
+    let b = aintegra_camel::export_bundle(&parse_wf(&doc)?, dep.version, &dep.env);
+    Ok(Json(json!({"hash": b.hash, "files": b.files.iter().map(|(n, c)| json!({"path": n, "content": c})).collect::<Vec<_>>()})))
 }

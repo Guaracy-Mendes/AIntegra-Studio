@@ -98,6 +98,7 @@ dependencies = [
  "aes-gcm",
  "aintegra-agent-sdk",
  "aintegra-agents",
+ "aintegra-camel",
  "aintegra-catalog",
  "aintegra-core",
  "aintegra-engine",
@@ -122,6 +123,18 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "aintegra-camel"
+version = "0.1.0"
+dependencies = [
+ "aintegra-core",
+ "aintegra-engine",
+ "hex",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
 ]
 
 [[package]]

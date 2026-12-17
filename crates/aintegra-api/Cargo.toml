@@ -31,6 +31,7 @@ aintegra-catalog = { version = "0.1.0", path = "../aintegra-catalog" }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "json", "chrono"] }
 aes-gcm = "0.11.1"
 rand = "0.10.5"
+aintegra-camel = { version = "0.1.0", path = "../aintegra-camel" }
 
 [dev-dependencies]
 http-body-util = "0.1.5"
