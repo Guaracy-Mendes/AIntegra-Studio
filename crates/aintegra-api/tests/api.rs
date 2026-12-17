@@ -700,3 +700,32 @@ async fn grpc_bridge_requires_a_client_certificate_when_configured() {
     assert_eq!(ok.error_code, "", "{ok:?}");
     assert!(call(base()).await.is_err(), "a client without a certificate must be refused");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tenants_have_separate_data_and_credentials() {
+    let mut acme = AppState::new();
+    acme.tenant = "acme".into();
+    acme.tokens = std::sync::Arc::new(vec![("a".into(), aintegra_api::Role::Admin, "acme-token".into())]);
+    let mut other = AppState::new();
+    other.tenant = "globex".into(); // no credentials: must refuse management calls
+    let mut def = AppState::new();
+    def.tokens = std::sync::Arc::new(vec![("d".into(), aintegra_api::Role::Admin, "default-token".into())]);
+    let base = serve(aintegra_api::app_multi(app(def), vec![("acme".into(), app(acme)), ("globex".into(), app(other))])).await;
+    let with = |t: &str| { let mut h = reqwest::header::HeaderMap::new(); h.insert("authorization", format!("Bearer {t}").parse().unwrap()); reqwest::Client::builder().default_headers(h).build().unwrap() };
+    let (d, a) = (with("default-token"), with("acme-token"));
+    let wf = json!({"name":"only-acme","nodes":[{"id":"t","type":"trigger.manual"}]});
+    assert_eq!(jsend(&a, reqwest::Method::POST, &format!("{base}/t/acme/v1/workflows"), wf.clone()).await.0, 201);
+    // the header form reaches the same tenant
+    let r = a.get(format!("{base}/v1/workflows")).header("x-aintegra-tenant", "acme").send().await.unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["items"].as_array().unwrap().len(), 1);
+    // the default tenant does not see it
+    assert_eq!(jget(&d, &format!("{base}/v1/workflows")).await["items"].as_array().unwrap().len(), 0);
+    // credentials do not cross tenants
+    assert_eq!(d.get(format!("{base}/t/acme/v1/workflows")).send().await.unwrap().status().as_u16(), 401);
+    assert_eq!(a.get(format!("{base}/v1/workflows")).send().await.unwrap().status().as_u16(), 401);
+    // a tenant without credentials is closed, and unknown tenants do not exist
+    assert_eq!(reqwest::get(format!("{base}/t/globex/v1/workflows")).await.unwrap().status().as_u16(), 401);
+    assert_eq!(reqwest::get(format!("{base}/t/nope/v1/workflows")).await.unwrap().status().as_u16(), 404);
+    // query strings survive the prefix
+    assert_eq!(a.get(format!("{base}/t/acme/v1/executions?limit=1")).send().await.unwrap().status().as_u16(), 200);
+}

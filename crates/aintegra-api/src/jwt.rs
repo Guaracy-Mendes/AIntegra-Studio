@@ -14,7 +14,8 @@ pub struct Jwt {
     keys: RwLock<Option<JwkSet>>,
 }
 
-pub struct Identity { pub name: String, pub role: Role }
+pub struct Identity { pub name: String, pub role: Role, /// `aintegra_tenant` claim; a token without it only works on the default tenant.
+    pub tenant: Option<String> }
 
 impl Jwt {
     pub fn from_env() -> Option<Arc<Self>> {
@@ -55,7 +56,7 @@ impl Jwt {
         match &self.audience { Some(a) => v.set_audience(&[a]), None => v.validate_aud = false }
         let claims: Value = decode(token, &key, &v).ok()?.claims;
         let name = ["preferred_username", "email", "sub"].iter().find_map(|k| claims.get(*k).and_then(|v| v.as_str())).unwrap_or("oidc-user").to_string();
-        Some(Identity { name, role: role_from(&claims) })
+        Some(Identity { name, role: role_from(&claims), tenant: claims.get("aintegra_tenant").and_then(|v| v.as_str()).map(String::from) })
     }
 }
 

@@ -99,5 +99,10 @@ TLS: set `AINTEGRA_GRPC_TLS_CERT` and `AINTEGRA_GRPC_TLS_KEY` (PEM files) on the
 `AINTEGRA_GRPC_TLS_CA` (PEM that signed the server certificate; or `AINTEGRA_GRPC_TLS=true` to use the system trust store) and, for mutual TLS, `AINTEGRA_GRPC_TLS_CERT` / `AINTEGRA_GRPC_TLS_KEY`.
 Without those the bridge is plaintext and logs a warning.
 
-Not done yet: JDBC drivers for other engines, per-request tenant selection inside a single instance. See
+Several tenants in one process: `AINTEGRA_TENANTS=acme,globex` adds tenants next to the default one. Each has its own engine, data, schedules and
+credentials (`AINTEGRA_API_TOKEN_ACME`, `AINTEGRA_TOKENS_ACME`; a JWT works only where its `aintegra_tenant` claim matches, and only on the default tenant when the claim is absent). Pick a tenant
+with `/t/acme/v1/…` (also for webhooks: `/t/acme/<hook path>`) or the `X-Aintegra-Tenant` header. A non-default tenant without credentials refuses every management call. Reads and writes always filter by tenant,
+and row-level security backs that up for non-superuser roles. The web UI, metrics, gRPC bridge and OTLP export serve the default tenant only.
+
+Not done yet: JDBC drivers for other engines. See
 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the progress log.

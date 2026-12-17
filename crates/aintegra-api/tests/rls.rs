@@ -44,3 +44,36 @@ async fn tenants_cannot_see_or_change_each_others_rows() {
     let _ = sqlx::query("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM rls_app").execute(&mut c).await;
     let _ = sqlx::query("DROP ROLE rls_app").execute(&mut c).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_tenants_in_one_database_load_only_their_own_data() {
+    use aintegra_api::{pg::Pg, AppState};
+    let Ok(url) = std::env::var("AINTEGRA_TEST_DATABASE_URL") else { return };
+    let crypto = std::sync::Arc::new(Crypto::from_secret("k"));
+    let (ta, tb) = ("mt-a", "mt-b");
+    let mut states = vec![];
+    for t in [ta, tb] {
+        let st = AppState::for_tenant(t);
+        let pg = Pg::connect_tenant(&url, crypto.clone(), t).await.unwrap();
+        pg.attach(&st).await.unwrap();
+        states.push((t, pg, st));
+    }
+    // create through the state's db handle (non-default tenants need credentials on the HTTP API)
+    for (t, pg, st) in &states {
+        let name = if *t == ta { "mt-alpha" } else { "mt-beta" };
+        { let mut g = st.db.inner.write().unwrap();
+          let rec = aintegra_api::db::WorkflowRec { id: format!("wf_{name}"), name: name.into(), description: String::new(), draft: serde_json::json!({"id": format!("wf_{name}"), "name": name, "nodes": []}), updated_at: chrono::Utc::now(), versions: vec![] };
+          if let Some(m) = &g.meta { m.workflow(&rec); }
+          g.order.push(rec.id.clone()); g.workflows.insert(rec.id.clone(), rec); }
+        pg.flush().await;
+    }
+    // "restart": fresh states load from the database
+    for (t, want) in [(ta, "mt-alpha"), (tb, "mt-beta")] {
+        let st = AppState::for_tenant(t);
+        Pg::connect_tenant(&url, crypto.clone(), t).await.unwrap().attach(&st).await.unwrap();
+        let names: Vec<String> = st.db.inner.read().unwrap().workflows.values().map(|w| w.name.clone()).collect();
+        assert_eq!(names, vec![want.to_string()], "tenant {t}");
+    }
+    let mut c = sqlx::PgConnection::connect(&url).await.unwrap();
+    for q in ["DELETE FROM workflow WHERE tenant_id IN ('mt-a','mt-b')", "DELETE FROM audit_log WHERE tenant_id IN ('mt-a','mt-b')", "DELETE FROM tenant WHERE id IN ('mt-a','mt-b')"] { sqlx::query(sqlx::AssertSqlSafe(q.to_string())).execute(&mut c).await.unwrap(); }
+}

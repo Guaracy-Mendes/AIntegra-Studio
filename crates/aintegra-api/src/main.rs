@@ -22,15 +22,31 @@ async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("AINTEGRA_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let state = AppState::new();
-    let mut pg_handle = None;
+    let mut pg_handles = vec![];
+    // Additional tenants (`AINTEGRA_TENANTS=acme,globex`) run in this process with their own engine, data and credentials;
+    // select one with `/t/<tenant>/…` or the `X-Aintegra-Tenant` header.
+    let extra: Vec<AppState> = std::env::var("AINTEGRA_TENANTS").unwrap_or_default().split(',').map(str::trim).filter(|t| !t.is_empty() && *t != "default")
+        .map(AppState::for_tenant).collect();
     // Durable mode when DATABASE_URL is set; otherwise everything lives in memory.
     if let Ok(url) = std::env::var("DATABASE_URL") {
-        let pg = aintegra_api::pg::Pg::connect(&url, aintegra_api::pg::Crypto::from_env()?).await?;
+        let crypto = std::sync::Arc::new(aintegra_api::pg::Crypto::from_env()?);
+        let pg = aintegra_api::pg::Pg::connect_tenant(&url, crypto.clone(), aintegra_api::pg::default_tenant()).await?;
         pg.attach(&state).await?;
-        pg_handle = Some(pg);
+        pg_handles.push(pg);
+        for st in &extra {
+            let pg = aintegra_api::pg::Pg::connect_tenant(&url, crypto.clone(), &st.tenant).await?;
+            pg.attach(st).await?;
+            pg_handles.push(pg);
+        }
         tracing::info!("persistence: PostgreSQL");
     } else {
         tracing::warn!("DATABASE_URL not set: running in memory, data is lost on restart");
+    }
+    for st in &extra {
+        if st.api_token.is_none() && st.tokens.is_empty() && st.jwt.is_none() { tracing::warn!("tenant {}: no credentials configured, its management API will refuse every request", st.tenant); }
+        aintegra_api::scheduler::spawn(st.clone());
+        aintegra_api::alerts::spawn(st.clone(), std::env::var("AINTEGRA_ALERT_WEBHOOK").ok().filter(|v| !v.is_empty()));
+        tracing::info!("tenant {} enabled", st.tenant);
     }
     aintegra_api::scheduler::spawn(state.clone());
     if let Some(a) = std::env::var("AINTEGRA_GRPC_ADDR").ok().filter(|v| !v.is_empty()) {
@@ -58,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("serving web UI from {web}");
         router = router.fallback_service(ServeDir::new(&web).fallback(ServeFile::new(format!("{web}/index.html"))));
     }
+    if !extra.is_empty() { router = aintegra_api::app_multi(router, extra.into_iter().map(|st| (st.tenant.clone(), app(st))).collect()); }
     tracing::info!("AIntegra API listening on http://{addr}");
     // stop on Ctrl-C / SIGTERM, then let the background writer drain so no accepted change is lost
     let shutdown = async {
@@ -66,6 +83,6 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("shutting down");
     };
     axum::serve(listener, router.layer(tower_http::cors::CorsLayer::permissive())).with_graceful_shutdown(shutdown).await?;
-    if let Some(pg) = pg_handle { pg.flush().await; }
+    for pg in pg_handles { pg.flush().await; }
     Ok(())
 }

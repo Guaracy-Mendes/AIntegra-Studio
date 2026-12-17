@@ -34,7 +34,9 @@ pub struct AppState { pub engine: Engine, pub db: Arc<Db>, /// When set, `/v1/*`
     /// OIDC/JWT bearer validation (`AINTEGRA_JWT_SECRET` or `AINTEGRA_JWT_JWKS_URL`, optional issuer/audience).
     pub jwt: Option<Arc<jwt::Jwt>>,
     /// `AINTEGRA_MAX_RUNNING`: webhook calls get `429` while this many executions are in flight.
-    pub max_running: Option<usize> }
+    pub max_running: Option<usize>,
+    /// Tenant this state serves (`default` unless built with `for_tenant`). Non-default tenants never accept unauthenticated management calls.
+    pub tenant: String }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role { Viewer, Editor, Admin }
@@ -59,7 +61,17 @@ impl AppState {
         }
         reg.register(aintegra_catalog::ApiCatalogAgent(db.clone()));
         Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new),
-               tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()), jwt: jwt::Jwt::from_env(), max_running: std::env::var("AINTEGRA_MAX_RUNNING").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0) }
+               tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()), jwt: jwt::Jwt::from_env(), max_running: std::env::var("AINTEGRA_MAX_RUNNING").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0), tenant: "default".into() }
+    }
+    /// State for an additional tenant of a multi-tenant instance: its own engine, data and credentials
+    /// (`AINTEGRA_API_TOKEN_<TENANT>` and `AINTEGRA_TOKENS_<TENANT>`, upper-cased, `-` as `_`).
+    pub fn for_tenant(name: &str) -> Self {
+        let key = name.to_ascii_uppercase().replace('-', "_");
+        let mut s = Self::new();
+        s.tenant = name.to_string();
+        s.api_token = std::env::var(format!("AINTEGRA_API_TOKEN_{key}")).ok().filter(|t| !t.is_empty()).map(Arc::new);
+        s.tokens = Arc::new(std::env::var(format!("AINTEGRA_TOKENS_{key}")).map(|v| parse_tokens(&v)).unwrap_or_default());
+        s
     }
 }
 impl Default for AppState { fn default() -> Self { Self::new() } }
@@ -74,6 +86,29 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response { (self.0, Json(json!({"error": {"code": self.1, "message": self.2}}))).into_response() }
 }
 type R<T = Json<Value>> = Result<T, ApiError>;
+
+/// Routes requests to per-tenant routers: `/t/<tenant>/…` or the `X-Aintegra-Tenant` header select a tenant, anything else goes to `default`.
+/// Credentials are per tenant, so choosing a tenant grants nothing by itself.
+pub fn app_multi(default: Router, others: Vec<(String, Router)>) -> Router {
+    use tower::ServiceExt;
+    let others: Arc<HashMap<String, Router>> = Arc::new(others.into_iter().collect());
+    Router::new().fallback_service(tower::service_fn(move |mut req: axum::extract::Request| {
+        let (default, others) = (default.clone(), others.clone());
+        async move {
+            let path = req.uri().path().to_string();
+            let (name, rest) = match path.strip_prefix("/t/") {
+                Some(r) => { let (n, rest) = r.split_once('/').unwrap_or((r, "")); (Some(n.to_string()), Some(format!("/{rest}"))) }
+                None => (req.headers().get("x-aintegra-tenant").and_then(|v| v.to_str().ok()).map(String::from), None),
+            };
+            if let Some(rest) = rest {
+                let uri = match req.uri().query() { Some(q) => format!("{rest}?{q}"), None => rest };
+                if let Ok(u) = uri.parse() { *req.uri_mut() = u; }
+            }
+            let router = match name.as_deref() { None | Some("") | Some("default") => default, Some(n) => match others.get(n) { Some(r) => r.clone(), None => return Ok::<_, Infallible>(ApiError::new(StatusCode::NOT_FOUND, "NOT_FOUND", "unknown tenant").into_response()) } };
+            Ok(router.oneshot(req).await.unwrap_or_else(|e| match e {}))
+        }
+    }))
+}
 
 pub fn app(state: AppState) -> Router {
     Router::new()
@@ -660,7 +695,10 @@ pub(crate) async fn identify(s: &AppState, given: &str) -> (Option<Role>, String
     let mut role = s.api_token.as_ref().filter(|t| eq(given, t)).map(|_| Role::Admin);
     let mut actor = "api-token".to_string();
     for (name, r, t) in s.tokens.iter() { if eq(given, t) && role.map_or(true, |x| *r > x) { role = Some(*r); actor = name.clone(); } }
-    if role.is_none() { if let Some(j) = &s.jwt { if let Some(id) = j.verify(given).await { role = Some(id.role); actor = id.name; } } }
+    if role.is_none() { if let Some(j) = &s.jwt { if let Some(id) = j.verify(given).await {
+        // a JWT is bound to one tenant by its `aintegra_tenant` claim (default tenant when absent)
+        if id.tenant.as_deref().unwrap_or("default") == s.tenant { role = Some(id.role); actor = id.name; }
+    } } }
     (role, actor)
 }
 
@@ -668,8 +706,8 @@ pub(crate) async fn identify(s: &AppState, given: &str) -> (Option<Role>, String
 /// (webhooks carry their own trigger authentication). Roles: viewer = read-only, editor = may change
 /// workflows/catalogs/variables and run, admin = also reveal secrets, deploy and read the audit log.
 async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if s.api_token.is_none() && s.tokens.is_empty() && s.jwt.is_none() { return next.run(req).await; }
     if !req.uri().path().starts_with("/v1/") { return next.run(req).await; }
+    if s.api_token.is_none() && s.tokens.is_empty() && s.jwt.is_none() && s.tenant == "default" { return next.run(req).await; }
     let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::to_owned);
     let query = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")).map(str::to_owned));
     let given = bearer.or(query).unwrap_or_default();
