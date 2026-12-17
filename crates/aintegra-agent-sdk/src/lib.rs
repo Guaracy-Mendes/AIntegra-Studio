@@ -43,6 +43,13 @@ pub trait LogSink: Send + Sync {
 pub struct NullSink;
 impl LogSink for NullSink { fn log(&self, _l: Level, _m: String) {} }
 
+/// Lets an agent (e.g. `ai.agent`) invoke other agents as tools. The runner resolves `${}` in the tool's
+/// config template with the call arguments as `body`, and masks any secrets it touched.
+#[async_trait]
+pub trait ToolRunner: Send + Sync {
+    async fn run(&self, agent_type: &str, config: &Value, args: &Value) -> Result<Value, AgentError>;
+}
+
 /// Execution context handed to an agent for one attempt.
 #[derive(Clone)]
 pub struct AgentCtx {
@@ -57,6 +64,7 @@ pub struct AgentCtx {
     pub scope: Value,
     pub log: Arc<dyn LogSink>,
     pub script: Arc<dyn ScriptRuntime>,
+    pub tools: Option<Arc<dyn ToolRunner>>,
 }
 
 impl AgentCtx {

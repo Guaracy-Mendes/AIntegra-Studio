@@ -11,7 +11,7 @@ const PLANNED: &[(&str, &str, &str, bool)] = &[
     ("grpc", "gRPC", "Connectors", false), ("soap", "SOAP / WSDL", "Connectors", true), ("keycloak", "Keycloak", "Connectors", true), ("ldap", "LDAP", "Connectors", true),
     ("servicenow", "ServiceNow", "Connectors", true), ("zendesk", "Zendesk", "Connectors", true), ("stripe", "Stripe", "Connectors", true), ("whatsapp", "WhatsApp", "Connectors", true),
     ("xdm", "X / Twitter DM", "Connectors", true), ("smpp", "SMPP", "Connectors", true), ("asterisk", "Asterisk", "Connectors", true), ("reactive", "Reactive Streams", "Connectors", false),
-    ("api.catalog", "Catalog API call", "API calls", false), ("ai.agent", "AI Agent (tools)", "AI & Agents", false), ("ai.rag", "RAG query", "AI & Agents", false),
+    ("api.catalog", "Catalog API call", "API calls", false), ("ai.rag", "RAG query", "AI & Agents", false),
 ];
 
 pub fn declare_all(r: &mut Registry) {

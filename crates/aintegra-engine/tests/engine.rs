@@ -243,3 +243,71 @@ async fn throughput_gate() {
     println!("{n} executions (4 tasks each): {rate:.0} exec/s");
     assert!(rate >= 200.0, "too slow: {rate:.0}/s");
 }
+
+/// Scripted OpenAI-compatible server: answers each request with the next canned response.
+async fn llm_stub(responses: Vec<Value>) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let seen2 = seen.clone();
+    tokio::spawn(async move {
+        for resp in responses {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let mut n = 0;
+            loop {
+                n += s.read(&mut buf[n..]).await.unwrap();
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let len: usize = text[..h].to_lowercase().split("content-length:").nth(1).and_then(|x| x.lines().next()).and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                    if n >= h + 4 + len { seen2.lock().unwrap().push(serde_json::from_str(&text[h + 4..h + 4 + len]).unwrap()); break; }
+                }
+            }
+            let body = resp.to_string();
+            s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    (format!("http://{addr}/v1"), seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ai_agent_calls_tools_then_answers() {
+    let (base, seen) = llm_stub(vec![
+        json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup","arguments":"{\"sku\":\"A1\"}"}}]}}]}),
+        json!({"choices":[{"message":{"role":"assistant","content":"{\"price\": 42}"}}],"usage":{"total_tokens":10}}),
+    ]).await;
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"a","type":"ai.agent","config":{
+        "base_url": base, "model":"m", "goal":"Find the price", "api_key":"${secret.llm}",
+        "tools":[{"name":"lookup","description":"price lookup","agent":"data.map","config":{"mapping":{"sku":"${body.sku}","price":42,"key":"${secret.llm}"}},
+                  "parameters":{"type":"object","properties":{"sku":{"type":"string"}}}}]}}]}));
+    let mut r = RunRequest::new(w, json!({"order": 7}));
+    r.secrets.insert("llm".into(), "sk-live-xyz".into());
+    let o = e.run(r).await;
+    assert_eq!(o.status, ExecStatus::Succeeded, "{:?}", o.error);
+    assert_eq!(o.output["json"], json!({"price": 42}));
+    assert_eq!(o.output["steps"][0]["tool"], "lookup");
+    assert_eq!(o.output["steps"][0]["result"]["sku"], "A1"); // ${body.sku} was resolved from the model's arguments
+    // the second request carries the tool result back to the model, and the first advertised the tool
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs[0]["tools"][0]["function"]["name"], "lookup");
+    assert_eq!(reqs[1]["messages"].as_array().unwrap().last().unwrap()["role"], "tool");
+    // secrets never reach events, stored runs or the output
+    let all = serde_json::to_string(&(e.hub.events(&o.execution_id), e.store.tasks(&o.execution_id), &o.output)).unwrap();
+    assert!(!all.contains("sk-live-xyz"), "leaked: {all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ai_agent_step_limit_and_tool_errors_are_handled() {
+    let call = |id: &str| json!({"choices":[{"message":{"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"nope","arguments":"{}"}}]}}]});
+    let (base, _) = llm_stub(vec![call("1"), call("2")]).await;
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"a","type":"ai.agent","config":{"base_url": base, "model":"m", "goal":"x", "max_steps": 2,
+        "tools":[{"name":"t","agent":"data.map","config":{}}]}}]}));
+    let o = e.run(RunRequest::new(w, json!({}))).await;
+    assert_eq!(o.error.unwrap().code, "AGENT_STEP_LIMIT");
+    // an agent cannot be configured as its own tool
+    let w = wf(json!({"nodes":[{"id":"a","type":"ai.agent","config":{"model":"m","goal":"x","tools":[{"name":"t","agent":"ai.agent"}]}}]}));
+    assert!(w.validate(&e.registry).iter().any(|i| i.message.contains("cannot be a tool")));
+}

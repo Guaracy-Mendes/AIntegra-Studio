@@ -28,6 +28,6 @@ pub(crate) mod testutil {
     use serde_json::{json, Value};
     use std::sync::Arc;
     pub fn ctx(config: Value) -> AgentCtx {
-        AgentCtx { task_id: "t".into(), attempt: 1, config, vars: json!({}), props: json!({}), scope: json!({}), log: Arc::new(NullSink), script: Arc::new(QuickJs::default()) }
+        AgentCtx { task_id: "t".into(), attempt: 1, config, vars: json!({}), props: json!({}), scope: json!({}), log: Arc::new(NullSink), script: Arc::new(QuickJs::default()), tools: None }
     }
 }

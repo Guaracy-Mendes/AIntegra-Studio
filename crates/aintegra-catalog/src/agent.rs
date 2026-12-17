@@ -100,7 +100,7 @@ mod tests {
     struct One(Catalog);
     impl CatalogLookup for One { fn lookup(&self, _: &str, _: Option<&str>) -> Option<Catalog> { Some(self.0.clone()) } }
     fn ctx(config: Value) -> AgentCtx {
-        AgentCtx { task_id: "t".into(), attempt: 1, config, vars: json!({}), props: json!({}), scope: json!({}), log: Arc::new(NullSink), script: Arc::new(Dummy) }
+        AgentCtx { task_id: "t".into(), attempt: 1, config, vars: json!({}), props: json!({}), scope: json!({}), log: Arc::new(NullSink), script: Arc::new(Dummy), tools: None }
     }
     struct Dummy;
     #[async_trait]

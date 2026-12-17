@@ -3,7 +3,7 @@
 use crate::events::EventHub;
 use crate::model::{is_side, Edge, Node, Workflow};
 use crate::store::*;
-use aintegra_agent_sdk::{AgentCtx, LogSink, Registry};
+use aintegra_agent_sdk::{AgentCtx, LogSink, Registry, ToolRunner};
 use aintegra_core::{
     expr::{ExprCtx, Interp, Report},
     mask::Masker,
@@ -324,6 +324,7 @@ impl Engine {
                             task_id: node.id.clone(), attempt, config: cfg.clone(), vars: st.vars.clone(), props: Value::Object(props), scope: cx.scope.clone(),
                             log: Arc::new(Sink { hub: self.hub.clone(), exec: st.exec_id.clone(), run: run_id.clone(), task: node.id.clone(), masker: masker.clone() }),
                             script: self.script.clone(),
+                            tools: Some(Arc::new(EngineTools { engine: self.clone(), st: st.clone(), cx: cx.clone(), env: env.clone() })),
                         };
                         let mut cancel = st.cancel.clone();
                         let fut = agent.execute(&actx, env.clone());
@@ -460,3 +461,26 @@ fn mapped_names(m: &Map<String, Value>) -> Vec<String> { m.keys().cloned().colle
 
 trait Tap: Sized { fn tap(mut self, f: impl FnOnce(&mut Self)) -> Self { f(&mut self); self } }
 impl Tap for Envelope {}
+
+/// Runs agents on behalf of `ai.agent`. Tool configs are resolved with the call arguments as `body`.
+struct EngineTools { engine: Engine, st: Arc<State>, cx: Cx, env: Envelope }
+
+#[async_trait::async_trait]
+impl ToolRunner for EngineTools {
+    async fn run(&self, agent_type: &str, config: &Value, args: &Value) -> Result<Value, AgentError> {
+        if agent_type == "ai.agent" || agent_type.starts_with("flow.") || agent_type.starts_with("trigger.") {
+            return Err(AgentError::config(format!("`{agent_type}` cannot be used as a tool")));
+        }
+        let agent = self.engine.registry.get(agent_type).ok_or_else(|| AgentError::new("AGENT_UNAVAILABLE", format!("agent type `{agent_type}` is not available")))?;
+        let raw = agent.descriptor().raw_config_keys;
+        let call_env = self.env.with_body(args.clone());
+        let cfg = self.engine.resolve(&self.st, config, &call_env, &self.cx, &raw)?;
+        let actx = AgentCtx {
+            task_id: format!("tool:{agent_type}"), attempt: 1, config: cfg, vars: self.st.vars.clone(), props: Value::Object(self.st.props.lock().unwrap().clone()),
+            scope: self.cx.scope.clone(), log: Arc::new(aintegra_agent_sdk::NullSink), script: self.engine.script.clone(), tools: None,
+        };
+        let out = tokio::time::timeout(Duration::from_millis(DEFAULT_TIMEOUT_MS), agent.execute(&actx, call_env)).await
+            .map_err(|_| AgentError::new("TIMEOUT", "tool timed out").retryable())??;
+        Ok(self.st.masker.read().unwrap().mask_value(&out.body))
+    }
+}
