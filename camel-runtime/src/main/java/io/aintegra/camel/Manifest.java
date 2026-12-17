@@ -14,5 +14,7 @@ public final class Manifest {
     public JsonNode config(String task) { return doc.path("tasks").path(task == null ? "" : task).path("config"); }
     public int maxAttempts(String task) { return Math.max(1, doc.path("tasks").path(task == null ? "" : task).path("retry").path("max_attempts").asInt(1)); }
     public long backoffMs(String task) { return doc.path("tasks").path(task == null ? "" : task).path("retry").path("backoff_ms").asLong(200); }
+    public long timeoutMs(String task) { return doc.path("tasks").path(task == null ? "" : task).path("timeout_ms").asLong(120_000); }
+    public JsonNode mapToProperties(String task) { return doc.path("tasks").path(task == null ? "" : task).path("mapToProperties"); }
     public String workflowId() { JsonNode n = doc.path("workflow_id"); return n.isMissingNode() || n.isNull() ? null : n.asText(); }
 }

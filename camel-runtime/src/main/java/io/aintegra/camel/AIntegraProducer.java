@@ -28,7 +28,7 @@ public class AIntegraProducer extends DefaultProducer {
         JsonNode out = null;
         for (int attempt = 1; ; attempt++) {
             try {
-                out = RuntimeBridge.bridge().execute(endpoint.getAgentType(), req);
+                out = RuntimeBridge.bridge().execute(endpoint.getAgentType(), req, m == null ? 120_000 : m.timeoutMs(endpoint.getTask()));
                 break;
             } catch (Bridge.BridgeException e) {
                 // same rule as the Rust engine: only transient upstream failures are retried, with exponential backoff
@@ -38,6 +38,13 @@ public class AIntegraProducer extends DefaultProducer {
             }
         }
         ex.getMessage().setBody(Bridge.JSON.writeValueAsString(out.path("body")));
+        // mapToProperties: "$.body.a.b" (or "$.a.b" on the envelope) becomes an exchange property aintegra.<name>
+        if (m != null) m.mapToProperties(endpoint.getTask()).fields().forEachRemaining(e -> {
+            if (!e.getValue().isTextual() || !e.getValue().asText().startsWith("$.")) return;
+            JsonNode n = out;
+            for (String part : e.getValue().asText().substring(2).split("\\.")) n = n.path(part);
+            if (!n.isMissingNode()) ex.setProperty("aintegra." + e.getKey(), n.isValueNode() ? n.asText() : n.toString());
+        });
         ex.getMessage().setHeader(Exchange.CONTENT_TYPE, "application/json");
         JsonNode status = out.path("attributes").path("http").path("status");
         if (status.isNumber()) ex.getMessage().setHeader(Exchange.HTTP_RESPONSE_CODE, status.asInt());

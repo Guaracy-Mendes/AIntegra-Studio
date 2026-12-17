@@ -23,9 +23,11 @@ public class Bridge {
     }
 
     /** Returns the output envelope, or throws with the agent's error code and message. */
-    public JsonNode execute(String agentType, JsonNode request) throws Exception {
+    public JsonNode execute(String agentType, JsonNode request) throws Exception { return execute(agentType, request, 120_000); }
+
+    public JsonNode execute(String agentType, JsonNode request, long timeoutMs) throws Exception {
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(base + "/v1/agents/" + agentType + "/execute"))
-            .timeout(Duration.ofSeconds(120)).header("content-type", "application/json")
+            .timeout(Duration.ofMillis(timeoutMs)).header("content-type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(request)));
         if (token != null && !token.isEmpty()) b.header("authorization", "Bearer " + token);
         HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString());

@@ -271,4 +271,4 @@ Code + tests + docs; schema/OpenAPI updated; accessibility checked (UI); telemet
 | Editor | Monaco bundled locally (offline) in a code window for script/condition/query |
 | Auth, observability, RAG, REST presets | JWT/OIDC bearer login with role claims, OTLP trace export, Kafka produce/consume/trigger (native protocol), MongoDB, MySQL/MariaDB, LDAP, SFTP (all tested against real servers), Camel JVM runtime with HTTP agent bridge (verified end to end), `traceparent` propagation, `ai.rag`, Ctrl+K palette, Elasticsearch/Stripe/Zendesk/ServiceNow/WhatsApp/Kafka REST proxy/Keycloak/Neo4j HTTP/GCP/Azure presets, AWS S3/SQS/SNS with SigV4 (verified against the AWS doc vector) | Done |
 | Connectors on real servers | Kafka (produce/consume/trigger), MongoDB, MySQL/MariaDB, LDAP, SFTP, JMS over STOMP, SMPP (stub SMSC only), file-watcher trigger; JWKS RS256 login test | Done |
-| Not started | Camel runtime parity (timeouts, mapToProperties, gRPC bridge), Kafka TLS/SASL, FTP/FTPS, generic JDBC, gRPC connector, Reactive Streams |
+| Not started | Camel runtime gRPC bridge, Kafka TLS/SASL, FTP/FTPS, generic JDBC, gRPC connector, Reactive Streams |
