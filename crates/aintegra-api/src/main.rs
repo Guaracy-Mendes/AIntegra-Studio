@@ -15,6 +15,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::warn!("DATABASE_URL not set: running in memory, data is lost on restart");
     }
+    aintegra_api::scheduler::spawn(state.clone());
     let mut router = app(state);
     // Serve the built web UI (no external assets) when present.
     let web = std::env::var("AINTEGRA_WEB_DIR").unwrap_or_else(|_| "web/dist".into());

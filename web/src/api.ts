@@ -1,7 +1,21 @@
 export type Json = any
 
+const token = () => localStorage.getItem('aintegra_token') ?? ''
+
+/** EventSource cannot send headers, so the token travels in the query string. */
+export function sse(url: string): EventSource {
+  const t = token()
+  return new EventSource(t ? url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(t) : url)
+}
+
 async function req(method: string, url: string, body?: Json): Promise<Json> {
-  const r = await fetch(url, { method, headers: body === undefined ? {} : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+  const headers: Record<string, string> = body === undefined ? {} : { 'content-type': 'application/json' }
+  if (token()) headers.authorization = 'Bearer ' + token()
+  const r = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
+  if (r.status === 401) {
+    const t = prompt('This server requires an API token:')
+    if (t) { localStorage.setItem('aintegra_token', t); return req(method, url, body) }
+  }
   const text = await r.text()
   const data = text ? JSON.parse(text) : null
   if (!r.ok) throw new Error(data?.error?.message ?? `${r.status} ${r.statusText}`)

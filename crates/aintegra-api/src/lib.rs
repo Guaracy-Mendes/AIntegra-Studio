@@ -1,6 +1,7 @@
 //! HTTP API: workflows & versions, variables, deployments, executions (+ SSE), webhook ingress.
 pub mod db;
 pub mod pg;
+pub mod scheduler;
 
 use aintegra_core::{Envelope, EventKind, ExecEvent};
 use aintegra_engine::{Engine, ExecStatus, RunRequest, Workflow};
@@ -21,14 +22,15 @@ use std::{collections::HashMap, convert::Infallible, sync::Arc};
 use tokio::sync::broadcast::error::RecvError;
 
 #[derive(Clone)]
-pub struct AppState { pub engine: Engine, pub db: Arc<Db> }
+pub struct AppState { pub engine: Engine, pub db: Arc<Db>, /// When set, `/v1/*` requires `Authorization: Bearer <token>` (or `?token=` for EventSource).
+    pub api_token: Option<Arc<String>> }
 
 impl AppState {
     pub fn new() -> Self {
         let db = Arc::new(Db::default());
         let mut reg = aintegra_agents::default_registry();
         reg.register(aintegra_catalog::ApiCatalogAgent(db.clone()));
-        Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db }
+        Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new) }
     }
 }
 impl Default for AppState { fn default() -> Self { Self::new() } }
@@ -75,6 +77,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/executions/{id}/stream", get(exec_events_stream))
         .route("/v1/executions/{id}/cancel", post(cancel_exec))
         .route("/hooks/{*path}", axum::routing::any(ingress))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
 }
 
@@ -271,7 +274,7 @@ fn load_doc(s: &AppState, id: &str, version: Option<u32>) -> Result<(Value, u32)
     }
 }
 
-fn request(s: &AppState, id: &str, doc: &Value, version: u32, env: &str, trigger: &str, body: Value, headers: Map<String, Value>, mocks: bool) -> Result<RunRequest, ApiError> {
+pub(crate) fn request(s: &AppState, id: &str, doc: &Value, version: u32, env: &str, trigger: &str, body: Value, headers: Map<String, Value>, mocks: bool) -> Result<RunRequest, ApiError> {
     let mut wf = parse_wf(doc)?;
     if wf.name.is_empty() { wf.name = id.into(); }
     let (vars, globals, secrets) = variables_for(s, id);
@@ -469,4 +472,17 @@ async fn deployment_bundle(State(s): State<AppState>, Path(id): Path<String>) ->
     let (doc, _) = load_doc(&s, &dep.workflow_id, Some(dep.version))?;
     let b = aintegra_camel::export_bundle(&parse_wf(&doc)?, dep.version, &dep.env);
     Ok(Json(json!({"hash": b.hash, "files": b.files.iter().map(|(n, c)| json!({"path": n, "content": c})).collect::<Vec<_>>()})))
+}
+
+/// Bearer-token gate for the management API. Webhook ingress, health and the static UI stay open
+/// (webhooks carry their own trigger authentication).
+async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let Some(tok) = &s.api_token else { return next.run(req).await };
+    if !req.uri().path().starts_with("/v1/") { return next.run(req).await; }
+    let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::to_owned);
+    let query = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")).map(str::to_owned));
+    let given = bearer.or(query).unwrap_or_default();
+    // constant-time comparison
+    let ok = given.len() == tok.len() && given.bytes().zip(tok.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    if ok { next.run(req).await } else { ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid API token").into_response() }
 }

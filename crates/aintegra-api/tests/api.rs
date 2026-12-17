@@ -161,3 +161,35 @@ async fn deployment_bundle_is_a_camel_route() {
     assert_eq!(b["hash"], d["route_bundle_hash"]);
     assert!(b["files"][0]["content"].as_str().unwrap().contains("platform-http:/b"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_workflow_fires_repeatedly() {
+    let st = AppState::new();
+    aintegra_api::scheduler::spawn(st.clone());
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"tick","mode":"async","nodes":[
+        {"id":"t","type":"trigger.schedule","config":{"interval_ms":150}},{"id":"m","type":"data.map","config":{}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let ex = jget(&c, &format!("{base}/v1/executions?workflow_id={id}")).await;
+    let items = ex["items"].as_array().unwrap();
+    assert!(items.len() >= 3, "only {} runs", items.len());
+    assert!(items.iter().all(|e| e["trigger"] == "schedule"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn api_token_protects_management_api_but_not_health() {
+    let mut st = AppState::new();
+    st.api_token = Some(std::sync::Arc::new("s3cret-token".into()));
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    assert_eq!(c.get(format!("{base}/healthz")).send().await.unwrap().status(), 200);
+    assert_eq!(c.get(format!("{base}/v1/workflows")).send().await.unwrap().status(), 401);
+    assert_eq!(c.get(format!("{base}/v1/workflows")).header("authorization", "Bearer nope").send().await.unwrap().status(), 401);
+    assert_eq!(c.get(format!("{base}/v1/workflows")).header("authorization", "Bearer s3cret-token").send().await.unwrap().status(), 200);
+    assert_eq!(c.get(format!("{base}/v1/workflows?token=s3cret-token")).send().await.unwrap().status(), 200);
+    assert_eq!(c.post(format!("{base}/hooks/none")).send().await.unwrap().status(), 404); // ingress is not behind the token
+}

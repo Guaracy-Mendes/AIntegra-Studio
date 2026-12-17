@@ -223,3 +223,23 @@ fn validate_reports_unknown_agent() {
     let w = wf(json!({"nodes":[{"id":"x","type":"nope.nothing"}]}));
     assert!(w.validate(&e.registry).iter().any(|i| i.level == "error" && i.message.contains("nope.nothing")));
 }
+
+/// Throughput gate from the PRD (≥ 200 executions/s on 4 vCPU). Run: cargo test --release -p aintegra-engine --test engine -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn throughput_gate() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"m","type":"data.map","config":{"mapping":{"a":"${body.n}"}}},
+        {"id":"s","type":"data.script","config":{"script":"return {n: body.a * 2}"}},
+        {"id":"r","type":"flow.respond","config":{"body":"${body}"}}],"edges":[["t","m"],["m","s"],["s","r"]]}));
+    let n = 3000;
+    let t0 = std::time::Instant::now();
+    let mut hs = vec![];
+    for i in 0..n { hs.push(e.start(RunRequest::new(w.clone(), json!({"n": i}))).handle); }
+    for h in hs { assert_eq!(h.await.unwrap().status, ExecStatus::Succeeded); }
+    let rate = n as f64 / t0.elapsed().as_secs_f64();
+    println!("{n} executions (4 tasks each): {rate:.0} exec/s");
+    assert!(rate >= 200.0, "too slow: {rate:.0}/s");
+}

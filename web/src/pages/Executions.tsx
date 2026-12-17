@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, type ExecEvent, type ExecSummary, type TaskRun } from '../api'
+import { api, sse, type ExecEvent, type ExecSummary, type TaskRun } from '../api'
 
 export function Executions({ id }: { id?: string }) {
   const [items, setItems] = useState<ExecSummary[]>([])
@@ -7,7 +7,7 @@ export function Executions({ id }: { id?: string }) {
   const load = () => api.get('/v1/executions' + (status ? `?status=${status}` : '')).then(r => setItems(r.items))
   useEffect(() => { load() }, [status])
   useEffect(() => { // live list: any execution status change triggers a refresh
-    const es = new EventSource('/v1/executions/stream')
+    const es = sse('/v1/executions/stream')
     let t: number | undefined
     es.addEventListener('execution', () => { clearTimeout(t); t = window.setTimeout(load, 150) })
     return () => es.close()
@@ -40,7 +40,7 @@ function Detail({ id }: { id: string }) {
   const refresh = () => Promise.all([api.get('/v1/executions/' + id), api.get(`/v1/executions/${id}/tasks`)]).then(([e, t]) => { setEx(e); setTasks(t.items) })
   useEffect(() => {
     refresh()
-    const es = new EventSource(`/v1/executions/${id}/stream`)
+    const es = sse(`/v1/executions/${id}/stream`)
     let t: number | undefined
     es.addEventListener('exec', (m: MessageEvent) => {
       const ev: ExecEvent = JSON.parse(m.data)

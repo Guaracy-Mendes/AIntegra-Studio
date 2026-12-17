@@ -1,0 +1,74 @@
+//! Fires deployed workflows whose trigger is `trigger.schedule` (`cron` 5/6-field, or `interval_ms`).
+//! A schedule never overlaps itself: if the previous run is still going, that tick is skipped.
+use crate::AppState;
+use aintegra_engine::Workflow;
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use std::{collections::HashMap, str::FromStr, time::Duration};
+
+enum Plan { Every(Duration), Cron(cron::Schedule) }
+
+fn plan(cfg: &serde_json::Value) -> Option<Plan> {
+    if let Some(ms) = cfg.get("interval_ms").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))) {
+        return Some(Plan::Every(Duration::from_millis(ms.max(50))));
+    }
+    let c = cfg.get("cron")?.as_str()?.trim();
+    // accept the usual 5-field form by adding a seconds field
+    let full = if c.split_whitespace().count() == 5 { format!("0 {c}") } else { c.to_string() };
+    cron::Schedule::from_str(&full).ok().map(Plan::Cron)
+}
+
+fn next_after(p: &Plan, t: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    match p { Plan::Every(d) => Some(t + chrono::Duration::from_std(*d).ok()?), Plan::Cron(s) => s.after(&t).next() }
+}
+
+struct Slot { next: DateTime<Utc>, running: Option<tokio::task::JoinHandle<()>> }
+
+pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut slots: HashMap<String, Slot> = HashMap::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            let now = Utc::now();
+            let active: Vec<(String, String, u32, String, serde_json::Value)> = {
+                let g = state.db.inner.read().unwrap();
+                g.deployments.iter().filter(|d| d.status == "active").filter_map(|d| {
+                    let doc = g.workflows.get(&d.workflow_id)?.versions.iter().find(|v| v.version == d.version)?.doc.clone();
+                    Some((d.id.clone(), d.workflow_id.clone(), d.version, d.env.clone(), doc))
+                }).collect()
+            };
+            slots.retain(|id, _| active.iter().any(|a| &a.0 == id));
+            for (dep_id, wf_id, version, env, doc) in active {
+                let Ok(wf) = serde_json::from_value::<Workflow>(doc.clone()) else { continue };
+                let Some(t) = wf.trigger().filter(|t| t.type_id == "trigger.schedule") else { continue };
+                let Some(p) = plan(&t.config) else { continue };
+                let slot = match slots.get_mut(&dep_id) {
+                    Some(s) => s,
+                    None => { let Some(n) = next_after(&p, now) else { continue }; slots.entry(dep_id.clone()).or_insert(Slot { next: n, running: None }) }
+                };
+                if now < slot.next { continue; }
+                slot.next = next_after(&p, now).unwrap_or(now + chrono::Duration::days(1));
+                if slot.running.as_ref().map(|h| !h.is_finished()).unwrap_or(false) { tracing::warn!("schedule for {wf_id} skipped: previous run still active"); continue; }
+                match crate::request(&state, &wf_id, &doc, version, &env, "schedule", json!({"scheduled_at": now}), Default::default(), false) {
+                    Ok(req) => { let s = state.engine.start(req); slot.running = Some(tokio::spawn(async move { let _ = s.handle.await; })); }
+                    Err(_) => tracing::error!("schedule for {wf_id}: invalid workflow document"),
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plans_parse() {
+        assert!(matches!(plan(&json!({"interval_ms": 500})), Some(Plan::Every(_))));
+        assert!(matches!(plan(&json!({"cron": "*/5 * * * *"})), Some(Plan::Cron(_))));
+        assert!(plan(&json!({"cron": "not a cron"})).is_none());
+        let p = plan(&json!({"cron": "0 12 * * *"})).unwrap();
+        let t = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z").unwrap().with_timezone(&Utc);
+        assert_eq!(next_after(&p, t).unwrap().to_rfc3339(), "2026-01-01T12:00:00+00:00");
+    }
+}

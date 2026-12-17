@@ -40,6 +40,11 @@ generated `.aintegra-master.key` — back it up).
     DATABASE_URL=postgres://aintegra:aintegra@localhost:5432/aintegra cargo run -p aintegra-api
     AINTEGRA_TEST_DATABASE_URL=postgres://aintegra:aintegra@localhost:5432/aintegra cargo test -p aintegra-api --test pg
 
+## Security
+
+Set `AINTEGRA_API_TOKEN` to require `Authorization: Bearer <token>` on `/v1/*` (the UI asks for it once). Webhook ingress
+(`/hooks/*`) and `/healthz` stay open; webhooks are expected to carry their own authentication.
+
 ## Web UI
 
     cd web && npm install && npm run build      # then the API serves web/dist at http://127.0.0.1:8080/
