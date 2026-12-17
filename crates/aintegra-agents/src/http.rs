@@ -5,6 +5,19 @@ use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
+/// W3C trace context: continue the caller's `traceparent` (same trace id, fresh span id) or start a trace
+/// derived from the execution id, so downstream services can correlate with an AIntegra execution.
+pub fn traceparent(input: &aintegra_core::Envelope) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write(input.id.as_bytes());
+    let span = format!("{:016x}", h.finish() | 1);
+    let inbound = input.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("traceparent")).and_then(|(_, v)| v.as_str());
+    let trace = inbound.and_then(|t| { let p: Vec<&str> = t.split('-').collect(); (p.len() == 4 && p[1].len() == 32 && p[1].bytes().all(|b| b.is_ascii_hexdigit())).then(|| p[1].to_lowercase()) })
+        .unwrap_or_else(|| { let mut h = std::collections::hash_map::DefaultHasher::new(); h.write(input.execution_id.as_bytes()); let a = h.finish(); h.write_u8(1); format!("{a:016x}{:016x}", h.finish()) });
+    format!("00-{trace}-{span}-01")
+}
+
 pub fn register(r: &mut Registry) {
     r.register(HttpRequest { id: "api.http" });
     r.register(HttpRequest { id: "http.request" });
@@ -55,7 +68,10 @@ impl Agent for HttpRequest {
     async fn execute(&self, ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
         let url = ctx.require_str("url")?;
         let method = ctx.cfg_str_or("method", if self.id == "webhook.out" { "POST" } else { "GET" });
-        let headers = ctx.config.get("headers").and_then(|v| v.as_object()).cloned();
+        let mut headers = ctx.config.get("headers").and_then(|v| v.as_object()).cloned();
+        if !headers.as_ref().is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("traceparent"))) {
+            headers.get_or_insert_with(Default::default).insert("traceparent".into(), json!(traceparent(&input)));
+        }
         let query = ctx.config.get("query").and_then(|v| v.as_object());
         let timeout = ctx.config.get("timeout_ms").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(15_000);
         ctx.info(format!("{method} {url}"));
@@ -70,6 +86,17 @@ impl Agent for HttpRequest {
 mod tests {
     use super::*;
     use crate::testutil::ctx;
+
+    #[test]
+    fn traceparent_continues_or_starts_a_trace() {
+        let mut e = aintegra_core::Envelope::new("exec1", json!(null));
+        let fresh = traceparent(&e);
+        assert!(fresh.starts_with("00-") && fresh.len() == 55 && fresh.ends_with("-01"), "{fresh}");
+        assert_eq!(fresh[3..35], traceparent(&e)[3..35]); // trace id is stable per execution, span id is not
+        e.headers.insert("Traceparent".into(), json!("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"));
+        let t = traceparent(&e);
+        assert!(t.contains("4bf92f3577b34da6a3ce929d0e0e4736") && !t.contains("00f067aa0ba902b7"), "{t}");
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Minimal one-shot HTTP server used instead of an external dependency.
