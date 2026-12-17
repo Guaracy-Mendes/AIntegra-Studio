@@ -4,6 +4,7 @@ pub mod aws;
 pub mod data;
 pub mod db;
 pub mod flow;
+pub mod grpc;
 pub mod mongo;
 pub mod mysql;
 pub mod format;
@@ -36,6 +37,7 @@ pub fn default_registry() -> Registry {
     preset::register(&mut r);
     aws::register(&mut r);
     mongo::register(&mut r);
+    grpc::register(&mut r);
     smpp::register(&mut r);
     jms::register(&mut r);
     sftp::register(&mut r);

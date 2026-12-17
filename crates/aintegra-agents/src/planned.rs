@@ -8,7 +8,7 @@ const PLANNED: &[(&str, &str, &str, bool)] = &[
     ("db.jdbc", "JDBC", "Connectors", true), 
      
     
-    ("grpc", "gRPC", "Connectors", false), 
+    
     
     ("reactive", "Reactive Streams", "Connectors", false),
     

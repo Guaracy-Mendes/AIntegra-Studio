@@ -36,3 +36,14 @@ rust_decimal = "1.43.0"
 ldap3 = { version = "0.12.1", default-features = false }
 russh = "0.66.2"
 russh-sftp = "4.0.0"
+tonic = "0.14.11"
+prost = "0.14.6"
+prost-reflect = { version = "0.16.5", features = ["serde"] }
+prost-types = "0.14.6"
+tonic-reflection = "0.14.11"
+bytes = "1.12.2"
+http = "1.6.0"
+tokio-stream = "0.1.19"
+
+[dev-dependencies]
+tonic-health = "0.14.11"
