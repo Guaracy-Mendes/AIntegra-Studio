@@ -49,6 +49,11 @@ impl AppState {
     pub fn new() -> Self {
         let db = Arc::new(Db::default());
         let mut reg = aintegra_agents::default_registry();
+        if let Ok(dir) = std::env::var("AINTEGRA_PLUGIN_DIR") {
+            let (ok, bad) = aintegra_agents::preset::load_plugins(&mut reg, std::path::Path::new(&dir));
+            if !ok.is_empty() { tracing::info!("loaded {} plugin agent(s): {}", ok.len(), ok.join(", ")); }
+            for b in bad { tracing::warn!("plugin rejected: {b}"); }
+        }
         reg.register(aintegra_catalog::ApiCatalogAgent(db.clone()));
         Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new),
                tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()), jwt: jwt::Jwt::from_env() }

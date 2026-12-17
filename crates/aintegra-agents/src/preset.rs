@@ -57,6 +57,35 @@ static PRESETS: &[Preset] = &[
 
 pub fn register(r: &mut Registry) { for p in PRESETS { r.register(PresetAgent(p)); } }
 
+/// Declarative plugins: every `*.json` file in `dir` defines one REST connector, with no code and no rebuild:
+/// `{"id","label","description","base_url","auth":"bearer|basic|api_key|none","operations":[{"name","method","path","body":"json|form|raw|none"}]}`.
+/// Returns what was loaded and what was rejected (with the reason). Definitions live for the whole process.
+pub fn load_plugins(r: &mut Registry, dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
+    let (mut ok, mut bad) = (vec![], vec![]);
+    let Ok(rd) = std::fs::read_dir(dir) else { return (ok, bad) };
+    let mut files: Vec<_> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().map(|x| x == "json").unwrap_or(false)).collect();
+    files.sort();
+    for f in files {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let res = (|| -> Result<Preset, String> {
+            let d: Value = serde_json::from_str(&std::fs::read_to_string(&f).map_err(|e| e.to_string())?).map_err(|e| format!("invalid JSON: {e}"))?;
+            let id = d["id"].as_str().filter(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')).ok_or("`id` is required (letters, digits, . _ -)")?;
+            if r.get(id).is_some() { return Err(format!("`{id}` is already an agent type")); }
+            let auth = match d["auth"].as_str().unwrap_or("none") { "bearer" => Auth::Bearer, "basic" => Auth::Basic, "api_key" => Auth::ApiKeyHeader, "none" => Auth::Optional, o => return Err(format!("unknown auth `{o}`")) };
+            let ops = d["operations"].as_array().filter(|a| !a.is_empty()).ok_or("`operations` must be a non-empty list")?.iter().map(|o| {
+                let body = match o["body"].as_str().unwrap_or("none") { "json" => Body::Json, "form" => Body::Form, "raw" => Body::Raw, "none" => Body::None, b => return Err(format!("unknown body kind `{b}`")) };
+                let method = o["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
+                if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&method.as_str()) { return Err(format!("unsupported method `{method}`")); }
+                Ok(Op { name: leak(o["name"].as_str().filter(|n| !n.is_empty()).ok_or("each operation needs a `name`")?), method: leak(&method), path: leak(o["path"].as_str().ok_or("each operation needs a `path`")?), body })
+            }).collect::<Result<Vec<_>, String>>()?;
+            Ok(Preset { id: leak(id), label: leak(d["label"].as_str().unwrap_or(id)), desc: leak(d["description"].as_str().unwrap_or("Declarative plugin")), auth, default_base: leak(d["base_url"].as_str().unwrap_or("")), base_from: "", ops: Box::leak(ops.into_boxed_slice()) })
+        })();
+        match res { Ok(p) => { ok.push(p.id.to_string()); r.register(PresetAgent(Box::leak(Box::new(p)))); } Err(e) => bad.push(format!("{name}: {e}")) }
+    }
+    (ok, bad)
+}
+
 pub struct PresetAgent(&'static Preset);
 
 /// Stripe-style form encoding: nested objects become `a[b]=c`, arrays `a[0]=c`.
@@ -241,6 +270,24 @@ mod tests {
         let r = seen.lock().unwrap().clone();
         assert!(r[0].starts_with("POST /ari/channels?api_key_unused=x ") && r[0].contains("Basic "), "{}", r[0]);
         assert!(r[1].starts_with("POST /2/dm_conversations/with/42/messages ") && r[1].contains("Bearer t"), "{}", r[1]);
+    }
+    #[tokio::test] async fn declarative_plugins_load_and_run() {
+        let dir = std::env::temp_dir().join(format!("aintegra-plugins-{}", aintegra_core::new_id("p")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (u, seen) = stub(r#"{"ok":true}"#).await;
+        std::fs::write(dir.join("crm.json"), json!({"id":"acme.crm","label":"Acme CRM","base_url":u,"auth":"bearer","operations":[{"name":"create_lead","method":"post","path":"/leads/{team}","body":"json"}]}).to_string()).unwrap();
+        std::fs::write(dir.join("bad.json"), r#"{"id":"stripe","operations":[{"name":"x","path":"/"}]}"#).unwrap();
+        std::fs::write(dir.join("broken.json"), "{nope").unwrap();
+        let mut reg = Registry::new();
+        register(&mut reg);
+        let (ok, bad) = load_plugins(&mut reg, &dir);
+        assert_eq!(ok, vec!["acme.crm"]);
+        assert!(bad.iter().any(|b| b.contains("already an agent type")) && bad.iter().any(|b| b.contains("invalid JSON")), "{bad:?}");
+        let agent = reg.get("acme.crm").unwrap();
+        agent.execute(&ctx(json!({"operation":"create_lead","token":"t0k","params":{"team":"emea","src":"web"},"body":{"name":"Ana"}})), Envelope::new("e", json!(null))).await.unwrap();
+        let r = seen.lock().unwrap()[0].clone();
+        assert!(r.starts_with("POST /leads/emea?src=web ") && r.contains("Bearer t0k") && r.ends_with(r#"{"name":"Ana"}"#), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[tokio::test] async fn config_errors_are_clear() {
         assert!(run("stripe", json!({"operation":"nope","api_key":"k"})).await.unwrap_err().message.contains("unknown operation"));
