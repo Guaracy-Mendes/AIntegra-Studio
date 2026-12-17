@@ -632,3 +632,29 @@ async fn gitops_snapshot_round_trips_between_servers() {
     assert_eq!(jget(&c, &format!("{b}/v1/workflows")).await["items"].as_array().unwrap().len(), 1);
     assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{b}/v1/gitops/import"), json!({"workflows":[{"id":"x"}]})).await.0, 400);
 }
+
+async fn grpc_call(addr: std::net::SocketAddr, token: Option<&str>, agent: &str, req: Value) -> Result<aintegra_api::grpc::ExecuteResponse, tonic::Status> {
+    let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect().await.unwrap();
+    let mut g = tonic::client::Grpc::new(ch);
+    g.ready().await.unwrap();
+    let mut r = tonic::Request::new(aintegra_api::grpc::ExecuteRequest { agent_type: agent.into(), request_json: req.to_string() });
+    if let Some(t) = token { r.metadata_mut().insert("authorization", format!("Bearer {t}").parse().unwrap()); }
+    let codec = tonic_prost::ProstCodec::<aintegra_api::grpc::ExecuteRequest, aintegra_api::grpc::ExecuteResponse>::default();
+    g.unary(r, "/aintegra.Bridge/Execute".parse().unwrap(), codec).await.map(|r| r.into_inner())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_bridge_executes_agents_and_checks_tokens() {
+    let mut st = AppState::new();
+    st.tokens = std::sync::Arc::new(vec![("v".into(), aintegra_api::Role::Viewer, "tv".into()), ("e".into(), aintegra_api::Role::Editor, "te".into())]);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let addr = l.local_addr().unwrap(); drop(l);
+    aintegra_api::grpc::spawn(st, addr);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let ok = grpc_call(addr, Some("te"), "data.transform", json!({"body": {"a": 1}, "config": {"expression": "{\"b\": a + 1}"}})).await.unwrap();
+    assert_eq!(ok.error_code, "", "{ok:?}");
+    assert!(ok.body_json.contains("\"b\":2") || ok.body_json.contains("\"b\": 2"), "{}", ok.body_json);
+    let bad = grpc_call(addr, Some("te"), "nope.agent", json!({})).await.unwrap();
+    assert_eq!(bad.error_code, "NOT_FOUND");
+    assert_eq!(grpc_call(addr, None, "data.transform", json!({})).await.unwrap_err().code(), tonic::Code::Unauthenticated);
+    assert_eq!(grpc_call(addr, Some("tv"), "data.transform", json!({})).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+}

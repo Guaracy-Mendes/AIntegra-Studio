@@ -19,7 +19,7 @@ curl -s $B/v1/deployments/$DID/bundle | python3 -c '
 import sys,json
 b=json.load(sys.stdin)
 for f in b["files"]:
-    open("${TMPDIR:-/tmp}/aintegra-e2e/bundle/"+f["path"].split("/")[-1],"w").write(f["content"])
+    open(sys.argv[1]+"/"+f["path"].split("/")[-1],"w").write(f["content"])
     print(f["path"])
-'
+' "${TMPDIR:-/tmp}/aintegra-e2e/bundle"
 cat ${TMPDIR:-/tmp}/aintegra-e2e/bundle/*.yaml

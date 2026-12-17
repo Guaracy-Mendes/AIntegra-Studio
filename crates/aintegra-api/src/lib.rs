@@ -1,5 +1,6 @@
 //! HTTP API: workflows & versions, variables, deployments, executions (+ SSE), webhook ingress.
 pub mod alerts;
+pub mod grpc;
 pub mod db;
 pub mod jwt;
 pub mod otel;
@@ -123,10 +124,16 @@ pub fn app(state: AppState) -> Router {
 /// the config is resolved against the supplied envelope and the workflow's variables (so `${secret.x}` works),
 /// and secrets are masked in the returned envelope.
 async fn execute_agent(State(s): State<AppState>, Path(type_id): Path<String>, Json(req): Json<Value>) -> R {
+    run_agent(&s, &type_id, &req).await.map(Json)
+}
+
+/// Shared by the HTTP and gRPC bridges.
+pub(crate) async fn run_agent(s: &AppState, type_id: &str, req: &Value) -> Result<Value, ApiError> {
+    let type_id = type_id.to_string();
     use aintegra_core::expr::{ExprCtx, Interp, Report};
     if type_id.starts_with("trigger.") || matches!(type_id.as_str(), "flow.decision" | "flow.loop" | "flow.try" | "flow.parallel") { return Err(ApiError::bad(format!("`{type_id}` is control flow and cannot be executed on its own"))); }
     let agent = s.engine.registry.get(&type_id).ok_or_else(|| ApiError::not_found("agent type"))?;
-    let (vars, globals, secrets) = variables_for(&s, req["workflow_id"].as_str().unwrap_or(""));
+    let (vars, globals, secrets) = variables_for(s, req["workflow_id"].as_str().unwrap_or(""));
     let mut env = aintegra_core::Envelope::new(req["execution_id"].as_str().unwrap_or("bridge"), req["body"].clone());
     if let Some(h) = req["headers"].as_object() { env.headers = h.clone(); }
     if let Some(p) = req["properties"].as_object() { env.properties = p.clone(); }
@@ -142,7 +149,7 @@ async fn execute_agent(State(s): State<AppState>, Path(type_id): Path<String>, J
     let mut masker = aintegra_core::mask::Masker::new();
     masker.extend(secrets.values().cloned());
     match agent.execute(&actx, env).await {
-        Ok(out) => Ok(Json(masker.mask_value(&out.as_value()))),
+        Ok(out) => Ok(masker.mask_value(&out.as_value())),
         Err(e) => Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, &e.code, masker.mask_str(&e.message))),
     }
 }
@@ -647,6 +654,16 @@ async fn deployment_bundle(State(s): State<AppState>, Path(id): Path<String>) ->
     Ok(Json(json!({"hash": b.hash, "files": b.files.iter().map(|(n, c)| json!({"path": n, "content": c})).collect::<Vec<_>>()})))
 }
 
+/// Role and actor name for a bearer token (static tokens first, then JWT).
+pub(crate) async fn identify(s: &AppState, given: &str) -> (Option<Role>, String) {
+    let eq = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0; // constant time
+    let mut role = s.api_token.as_ref().filter(|t| eq(given, t)).map(|_| Role::Admin);
+    let mut actor = "api-token".to_string();
+    for (name, r, t) in s.tokens.iter() { if eq(given, t) && role.map_or(true, |x| *r > x) { role = Some(*r); actor = name.clone(); } }
+    if role.is_none() { if let Some(j) = &s.jwt { if let Some(id) = j.verify(given).await { role = Some(id.role); actor = id.name; } } }
+    (role, actor)
+}
+
 /// Bearer-token gate for the management API. Webhook ingress, health and the static UI stay open
 /// (webhooks carry their own trigger authentication). Roles: viewer = read-only, editor = may change
 /// workflows/catalogs/variables and run, admin = also reveal secrets, deploy and read the audit log.
@@ -656,11 +673,7 @@ async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum
     let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::to_owned);
     let query = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")).map(str::to_owned));
     let given = bearer.or(query).unwrap_or_default();
-    let eq = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0; // constant time
-    let mut role = s.api_token.as_ref().filter(|t| eq(&given, t)).map(|_| Role::Admin);
-    let mut actor = "api-token".to_string();
-    for (name, r, t) in s.tokens.iter() { if eq(&given, t) && role.map_or(true, |x| *r > x) { role = Some(*r); actor = name.clone(); } }
-    if role.is_none() { if let Some(j) = &s.jwt { if let Some(id) = j.verify(&given).await { role = Some(id.role); actor = id.name; } } }
+    let (role, actor) = identify(&s, &given).await;
     let Some(role) = role else { return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid API token").into_response() };
     let path = req.uri().path();
     let read = req.method() == Method::GET || (req.method() == Method::POST && path.ends_with("/validate"));

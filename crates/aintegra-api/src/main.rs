@@ -33,6 +33,11 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("DATABASE_URL not set: running in memory, data is lost on restart");
     }
     aintegra_api::scheduler::spawn(state.clone());
+    if let Some(a) = std::env::var("AINTEGRA_GRPC_ADDR").ok().filter(|v| !v.is_empty()) {
+        let a: std::net::SocketAddr = a.parse().map_err(|e| anyhow::anyhow!("AINTEGRA_GRPC_ADDR: {e}"))?;
+        tracing::info!("gRPC bridge listening on {a}");
+        aintegra_api::grpc::spawn(state.clone(), a);
+    }
     aintegra_api::alerts::spawn(state.clone(), std::env::var("AINTEGRA_ALERT_WEBHOOK").ok().filter(|v| !v.is_empty()));
     if let Some(ep) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|v| !v.is_empty()) { tracing::info!("exporting traces to {ep}"); aintegra_api::otel::spawn(state.clone(), ep); }
     // retention: finished executions older than AINTEGRA_RETENTION_DAYS (default 30; 0 = keep forever)

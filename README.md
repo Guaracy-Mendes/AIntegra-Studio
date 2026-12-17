@@ -89,5 +89,12 @@ real servers (Postgres, MySQL, MongoDB, Redis, RabbitMQ, Kafka, ActiveMQ, LDAP, 
 
 GitOps: `GET /v1/gitops/export` and `POST /v1/gitops/import` move workflow drafts and non-secure variables as one JSON snapshot; `scripts/gitops.sh export|import <dir>` keeps them as files in a git directory.
 
-Not done yet: JDBC drivers for other engines, a gRPC bridge for the Camel runtime (HTTP today), multi-tenant RLS. See
+Multi-tenant storage: several instances can share one PostgreSQL database, each with its own `AINTEGRA_TENANT` (default `default`).
+Row-level security (migration `0003_rls`) hides other tenants' rows and refuses writes into them, so connect with a role that is **not** a
+superuser and does not own the tables with `BYPASSRLS` (superusers bypass RLS).
+
+gRPC bridge: set `AINTEGRA_GRPC_ADDR` (e.g. `0.0.0.0:9090`) on the server and `AINTEGRA_GRPC_URL=host:9090` on the Camel runtime to use
+`aintegra.Bridge/Execute` instead of HTTP for agent calls (same tokens, via `authorization` metadata; plaintext, so keep it on a trusted network).
+
+Not done yet: JDBC drivers for other engines, per-request tenant selection inside a single instance. See
 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the progress log.

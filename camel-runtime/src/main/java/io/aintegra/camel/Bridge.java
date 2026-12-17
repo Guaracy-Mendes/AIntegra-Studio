@@ -15,17 +15,25 @@ public class Bridge {
     private final String base;
     private final String token;
 
+    private GrpcBridge grpc;
+
+    /** Uses gRPC instead of HTTP for agent calls. */
+    public Bridge viaGrpc(String target) { this.grpc = new GrpcBridge(target, token); return this; }
+
     public Bridge(String base, String token) { this.base = base.replaceAll("/+$", ""); this.token = token; }
 
     public static Bridge fromEnv() {
         String url = System.getenv().getOrDefault("AINTEGRA_URL", "http://127.0.0.1:8080");
-        return new Bridge(url, System.getenv("AINTEGRA_API_TOKEN"));
+        Bridge b = new Bridge(url, System.getenv("AINTEGRA_API_TOKEN"));
+        String g = System.getenv("AINTEGRA_GRPC_URL"); // host:port of the server's AINTEGRA_GRPC_ADDR
+        return g == null || g.isEmpty() ? b : b.viaGrpc(g);
     }
 
     /** Returns the output envelope, or throws with the agent's error code and message. */
     public JsonNode execute(String agentType, JsonNode request) throws Exception { return execute(agentType, request, 120_000); }
 
     public JsonNode execute(String agentType, JsonNode request, long timeoutMs) throws Exception {
+        if (grpc != null) return grpc.execute(agentType, request, timeoutMs);
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(base + "/v1/agents/" + agentType + "/execute"))
             .timeout(Duration.ofMillis(timeoutMs)).header("content-type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(request)));

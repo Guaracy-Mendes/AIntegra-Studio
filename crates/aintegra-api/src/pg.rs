@@ -14,10 +14,15 @@ use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-const TENANT: &str = "default";
+/// Tenant of this instance (`AINTEGRA_TENANT`, default `default`); row-level security keeps tenants apart in a shared database.
+fn tenant() -> &'static str {
+    static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::env::var("AINTEGRA_TENANT").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "default".into()))
+}
 const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../../../db/migrations/0001_init.sql")),
     ("0002_catalog", include_str!("../../../db/migrations/0002_catalog.sql")),
+    ("0003_rls", include_str!("../../../db/migrations/0003_rls.sql")),
 ];
 
 pub struct Crypto(Aes256Gcm);
@@ -68,8 +73,11 @@ fn from_s<T: DeserializeOwned>(v: String) -> Option<T> { serde_json::from_value(
 
 impl Pg {
     pub async fn connect(url: &str, crypto: Crypto) -> anyhow::Result<Arc<Self>> {
-        let pool = PgPoolOptions::new().max_connections(8).connect(url).await?;
+        let pool = PgPoolOptions::new().max_connections(8)
+            .after_connect(|conn, _| Box::pin(async move { sqlx::query("SELECT set_config('app.tenant', $1, false)").bind(tenant()).execute(&mut *conn).await.map(|_| ()) }))
+            .connect(url).await?;
         migrate(&pool).await?;
+        sqlx::query("INSERT INTO tenant(id, name) VALUES($1, $1) ON CONFLICT DO NOTHING").bind(tenant()).execute(&pool).await?;
         let (tx, rx) = mpsc::unbounded_channel();
         let me = Arc::new(Self { pool: pool.clone(), tx, crypto: Arc::new(crypto) });
         tokio::spawn(writer(pool, rx, me.crypto.clone()));
@@ -203,7 +211,7 @@ async fn apply(c: &mut sqlx::PgConnection, op: &Op, crypto: &Crypto) -> Result<(
     match op {
         Op::Exec(e) => { sqlx::query("INSERT INTO execution(id,tenant_id,workflow_id,version,env,trigger,status,mode,correlation_id,uses_mocks,started_at,ended_at,duration_ms,input,output,error) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
             ON CONFLICT(id) DO UPDATE SET status=$7,ended_at=$12,duration_ms=$13,output=$15,error=$16")
-            .bind(&e.id).bind(TENANT).bind(&e.workflow_id).bind(e.version as i32).bind(&e.env).bind(&e.trigger).bind(s(&e.status)).bind(&e.mode).bind(&e.correlation_id).bind(e.uses_mocks)
+            .bind(&e.id).bind(tenant()).bind(&e.workflow_id).bind(e.version as i32).bind(&e.env).bind(&e.trigger).bind(s(&e.status)).bind(&e.mode).bind(&e.correlation_id).bind(e.uses_mocks)
             .bind(e.started_at).bind(e.ended_at).bind(e.duration_ms.map(|d| d as i64)).bind(&e.input).bind(&e.output).bind(e.error.as_ref().map(|x| json!(x))).execute(c).await?; }
         Op::Task(t) => { sqlx::query("INSERT INTO task_run(id,execution_id,parent_id,node_id,label,agent_type,iteration,status,attempt,is_mock,started_at,ended_at,duration_ms,offset_ms,input,output,error) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
             ON CONFLICT(id) DO UPDATE SET status=$8,attempt=$9,is_mock=$10,ended_at=$12,duration_ms=$13,input=$15,output=$16,error=$17")
@@ -213,7 +221,7 @@ async fn apply(c: &mut sqlx::PgConnection, op: &Op, crypto: &Crypto) -> Result<(
             .bind(&e.execution_id).bind(e.seq as i64).bind(e.ts).bind(&e.task_run_id).bind(&e.task_id).bind(s(&e.level)).bind(s(&e.kind)).bind(&e.data).execute(c).await?; }
         Op::Workflow(w) => {
             sqlx::query("INSERT INTO workflow(id,tenant_id,name,description,draft,updated_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO UPDATE SET name=$3,description=$4,draft=$5,updated_at=$6")
-                .bind(&w.id).bind(TENANT).bind(&w.name).bind(&w.description).bind(&w.draft).bind(w.updated_at).execute(&mut *c).await?;
+                .bind(&w.id).bind(tenant()).bind(&w.name).bind(&w.description).bind(&w.draft).bind(w.updated_at).execute(&mut *c).await?;
             for v in &w.versions { sqlx::query("INSERT INTO workflow_version(workflow_id,version,hash,doc,note,published_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
                 .bind(&w.id).bind(v.version as i32).bind(&v.hash).bind(&v.doc).bind(&v.note).bind(v.published_at).execute(&mut *c).await?; }
         }
@@ -222,7 +230,7 @@ async fn apply(c: &mut sqlx::PgConnection, op: &Op, crypto: &Crypto) -> Result<(
             let (plain, enc): (Option<&Value>, Option<Vec<u8>>) = if v.secure { (None, Some(crypto.seal(&v.value))) } else { (Some(&v.value), None) };
             sqlx::query("INSERT INTO variable(id,tenant_id,name,scope,secure,description,value,value_enc,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
                 ON CONFLICT(id) DO UPDATE SET name=$3,scope=$4,secure=$5,description=$6,value=$7,value_enc=$8,updated_at=$9")
-                .bind(&v.id).bind(TENANT).bind(&v.name).bind(&v.scope).bind(v.secure).bind(&v.description).bind(plain).bind(enc).bind(v.updated_at.unwrap_or_else(Utc::now)).execute(c).await?; }
+                .bind(&v.id).bind(tenant()).bind(&v.name).bind(&v.scope).bind(v.secure).bind(&v.description).bind(plain).bind(enc).bind(v.updated_at.unwrap_or_else(Utc::now)).execute(c).await?; }
         Op::VarDel(id) => { sqlx::query("DELETE FROM variable WHERE id=$1").bind(id).execute(c).await?; }
         Op::Deps(ds) => { for d in ds { sqlx::query("INSERT INTO deployment(id,workflow_id,version,env,status,route_bundle_hash,deployed_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET status=$5")
             .bind(&d.id).bind(&d.workflow_id).bind(d.version as i32).bind(&d.env).bind(&d.status).bind(&d.route_bundle_hash).bind(d.deployed_at).execute(&mut *c).await?; } }
