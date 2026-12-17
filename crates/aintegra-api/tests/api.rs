@@ -495,3 +495,32 @@ async fn variables_export_omits_secrets_and_import_upserts() {
     let list = jget(&c, &format!("{other}/v1/variables")).await;
     assert_eq!(list["items"][0]["value"], "https://b");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn db_trigger_runs_once_per_new_row() {
+    let Ok(url) = std::env::var("AINTEGRA_TEST_DATABASE_URL") else { eprintln!("skipped: no AINTEGRA_TEST_DATABASE_URL"); return };
+    use aintegra_agent_sdk::{Agent, AgentCtx, NullSink};
+    let ctx = |cfg: Value| AgentCtx { task_id: "t".into(), attempt: 1, config: cfg, vars: json!({}), props: json!({}), scope: json!({}), log: std::sync::Arc::new(NullSink), script: std::sync::Arc::new(aintegra_script::QuickJs::default()), tools: None };
+    let sql = |q: &str| { let c = ctx(json!({"url": url, "query": q})); async move { aintegra_agents::db::PgQuery.execute(&c, aintegra_core::Envelope::new("e", json!(null))).await.unwrap(); } };
+    sql("DROP TABLE IF EXISTS trig_orders").await;
+    sql("CREATE TABLE trig_orders(id serial primary key, item text)").await;
+    sql("INSERT INTO trig_orders(item) VALUES ('old')").await;
+    let st = AppState::new();
+    aintegra_api::scheduler::spawn(st.clone());
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"dbp","mode":"async","nodes":[
+        {"id":"t","type":"trigger.db","config":{"url": url, "query":"SELECT id, item FROM trig_orders WHERE ($1::int IS NULL OR id > $1::int) ORDER BY id","cursor_column":"id","from":"now","poll_ms":200}},
+        {"id":"m","type":"data.map","config":{"mapping":{"got":"${body.item}"}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await; // first poll records the mark and skips 'old'
+    sql("INSERT INTO trig_orders(item) VALUES ('a'), ('b')").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    sql("INSERT INTO trig_orders(item) VALUES ('c')").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let ex = jget(&c, &format!("{base}/v1/executions?workflow_id={id}")).await;
+    assert_eq!(ex["items"].as_array().unwrap().len(), 3, "{ex}");
+    sql("DROP TABLE trig_orders").await;
+}

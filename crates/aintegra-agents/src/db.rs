@@ -23,6 +23,17 @@ async fn pool(url: &str) -> Result<PgPool, AgentError> {
 /// Never echo the connection string (it contains the password) in errors.
 fn sanitize(msg: &str, url: &str) -> String { msg.replace(url, "<url>") }
 
+/// For triggers: run a SELECT and return its rows as a JSON array. Parameters are bound as text/number/bool.
+pub async fn select_json(url: &str, sql: &str, params: &[Value]) -> Result<Vec<Value>, AgentError> {
+    let pool = pool(url).await?;
+    let stmt = format!("SELECT coalesce(json_agg(t), '[]'::json) FROM ({}) t", sql.trim().trim_end_matches(';'));
+    let mut q = sqlx::query_scalar::<_, sqlx::types::Json<Value>>(sqlx::AssertSqlSafe(stmt));
+    for p in params { q = match p { Value::Null => q.bind(None::<String>), Value::Bool(b) => q.bind(*b), Value::Number(n) if n.is_i64() => q.bind(n.as_i64()), Value::Number(n) => q.bind(n.as_f64()),
+        Value::String(s) => q.bind(s.clone()), o => q.bind(sqlx::types::Json(o.clone())) }; }
+    let rows = q.fetch_one(&pool).await.map_err(|e| AgentError::new("DB_ERROR", sanitize(&e.to_string(), url)))?.0;
+    Ok(rows.as_array().cloned().unwrap_or_default())
+}
+
 pub struct PgQuery;
 #[async_trait]
 impl Agent for PgQuery {

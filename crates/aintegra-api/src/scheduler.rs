@@ -41,10 +41,10 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
             slots.retain(|id, _| active.iter().any(|a| &a.0 == id));
             for (dep_id, wf_id, version, env, doc) in active {
                 let Ok(wf) = serde_json::from_value::<Workflow>(doc.clone()) else { continue };
-                let Some(t) = wf.trigger().filter(|t| matches!(t.type_id.as_str(), "trigger.schedule" | "trigger.rabbit" | "trigger.file" | "trigger.kafka")) else { continue };
-                let (rabbit, file, kafka) = (t.type_id == "trigger.rabbit", t.type_id == "trigger.file", t.type_id == "trigger.kafka");
+                let Some(t) = wf.trigger().filter(|t| matches!(t.type_id.as_str(), "trigger.schedule" | "trigger.rabbit" | "trigger.file" | "trigger.kafka" | "trigger.db")) else { continue };
+                let (rabbit, file, kafka, dbp) = (t.type_id == "trigger.rabbit", t.type_id == "trigger.file", t.type_id == "trigger.kafka", t.type_id == "trigger.db");
                 // queue consumers poll at `poll_ms` (default 1s); schedules use cron / interval_ms
-                let Some(p) = (if rabbit || file || kafka { Some(Plan::Every(Duration::from_millis(t.config.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(1000).max(100)))) } else { plan(&t.config) }) else { continue };
+                let Some(p) = (if rabbit || file || kafka || dbp { Some(Plan::Every(Duration::from_millis(t.config.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(1000).max(100)))) } else { plan(&t.config) }) else { continue };
                 let slot = match slots.get_mut(&dep_id) {
                     Some(s) => s,
                     None => { let Some(n) = next_after(&p, now) else { continue }; slots.entry(dep_id.clone()).or_insert(Slot { next: n, running: None }) }
@@ -52,6 +52,12 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
                 if now < slot.next { continue; }
                 slot.next = next_after(&p, now).unwrap_or(now + chrono::Duration::days(1));
                 if slot.running.as_ref().map(|h| !h.is_finished()).unwrap_or(false) { tracing::warn!("schedule for {wf_id} skipped: previous run still active"); continue; }
+                if dbp {
+                    let (st, cfg) = (state.clone(), t.config.clone());
+                    let (wf_id2, doc2, env2, dep2) = (wf_id.clone(), doc.clone(), env.clone(), dep_id.clone());
+                    slot.running = Some(tokio::spawn(async move { poll_db(st, cfg, wf_id2, doc2, version, env2, dep2).await }));
+                    continue;
+                }
                 if kafka {
                     let (st, cfg) = (state.clone(), t.config.clone());
                     let (wf_id2, doc2, env2, dep2) = (wf_id.clone(), doc.clone(), env.clone(), dep_id.clone());
@@ -97,6 +103,37 @@ async fn poll_queue(state: AppState, cfg: serde_json::Value, wf_id: String, doc:
             Ok(None) => return,
             Err(e) => { tracing::warn!("trigger.rabbit for {wf_id}: {}", e.message); return }
         }
+    }
+}
+
+static DB_CURSORS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, serde_json::Value>>> = std::sync::OnceLock::new();
+
+/// `query` is a SELECT that uses `$1` for the last seen value of `cursor_column` (null on the first run) and orders by that
+/// column. Each returned row starts one execution; the highest cursor value seen is remembered per deployment, in memory.
+/// With `from: now` the first poll only records the current high-water mark and skips the existing rows.
+async fn poll_db(state: AppState, cfg: serde_json::Value, wf_id: String, doc: serde_json::Value, version: u32, env: String, dep_id: String) {
+    use aintegra_core::expr::{ExprCtx, Interp, Report};
+    let (vars, globals, secrets) = crate::variables_for(&state, &wf_id);
+    let ctx = ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
+    let (mut rep, i) = (Report::default(), Interp::new(&ctx));
+    let url = i.resolve_str(cfg["url"].as_str().unwrap_or(""), &mut rep).ok().and_then(|v| v.as_str().map(String::from));
+    let (Some(url), Some(query), Some(col)) = (url, cfg["query"].as_str(), cfg["cursor_column"].as_str()) else { tracing::error!("trigger.db for {wf_id}: `url`, `query` and `cursor_column` are required"); return };
+    let cursors = DB_CURSORS.get_or_init(Default::default);
+    let known = cursors.lock().unwrap().get(&dep_id).cloned();
+    let param = known.clone().unwrap_or(serde_json::Value::Null);
+    match aintegra_agents::db::select_json(&url, query, &[param]).await {
+        Ok(rows) => {
+            if known.is_none() && cfg["from"].as_str() == Some("now") {
+                if let Some(last) = rows.last().map(|r| r[col].clone()) { cursors.lock().unwrap().insert(dep_id, last); } else { cursors.lock().unwrap().insert(dep_id, serde_json::Value::Null); }
+                return;
+            }
+            for r in rows {
+                let cur = r[col].clone();
+                if let Ok(req) = crate::request(&state, &wf_id, &doc, version, &env, "db", r, Default::default(), false) { let s = state.engine.start(req); let _ = s.handle.await; }
+                if !cur.is_null() { cursors.lock().unwrap().insert(dep_id.clone(), cur); }
+            }
+        }
+        Err(e) => tracing::warn!("trigger.db for {wf_id}: {}", e.message),
     }
 }
 

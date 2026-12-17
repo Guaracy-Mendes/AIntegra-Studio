@@ -14,6 +14,7 @@ pub fn register(r: &mut Registry) {
         ("trigger.wf", "Workflow event", "Started by another workflow"),
         ("trigger.file", "File watcher", "One execution per file appearing in a folder (dir, pattern, poll_ms, after: delete|move)"),
         ("trigger.kafka", "Kafka consumer", "One execution per record (brokers, topic, partition, from: latest|earliest, poll_ms)"),
+        ("trigger.db", "Database poll", "One execution per new row of a PostgreSQL query (url, query, cursor_column, poll_ms)"),
         ("trigger.rabbit", "RabbitMQ consumer", "One execution per message taken from a queue (url, queue, poll_ms)"),
     ] { r.register(Trigger { id, label, desc }); }
     r.register(Respond).register(Delay).register(MockSource);
