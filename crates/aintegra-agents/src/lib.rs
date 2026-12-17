@@ -6,6 +6,8 @@ pub mod flow;
 pub mod format;
 pub mod http;
 pub mod planned;
+pub mod rabbit;
+pub mod redis_agent;
 
 use aintegra_agent_sdk::Registry;
 
@@ -17,6 +19,8 @@ pub fn default_registry() -> Registry {
     flow::register(&mut r);
     ai::register(&mut r);
     db::register(&mut r);
+    redis_agent::register(&mut r);
+    rabbit::register(&mut r);
     planned::declare_all(&mut r);
     r
 }

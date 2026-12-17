@@ -4,8 +4,8 @@ use aintegra_agent_sdk::{AgentDescriptor, Registry};
 
 const PLANNED: &[(&str, &str, &str, bool)] = &[
     ("trigger.kafka", "Kafka consumer", "Triggers", true), ("trigger.rabbit", "RabbitMQ consumer", "Triggers", false), ("trigger.file", "File / FTP poll", "Triggers", true),
-    ("kafka.produce", "Kafka produce", "Connectors", false), ("rabbit.publish", "RabbitMQ publish", "Connectors", false), ("db.postgres", "PostgreSQL", "Connectors", false),
-    ("db.jdbc", "JDBC", "Connectors", true), ("redis", "Redis", "Connectors", false), ("mongo", "MongoDB", "Connectors", true), ("elastic", "Elasticsearch", "Connectors", true),
+    ("kafka.produce", "Kafka produce", "Connectors", false), ("db.postgres", "PostgreSQL", "Connectors", false),
+    ("db.jdbc", "JDBC", "Connectors", true), ("mongo", "MongoDB", "Connectors", true), ("elastic", "Elasticsearch", "Connectors", true),
     ("neo4j", "Neo4j", "Connectors", true), ("pgvector", "PGVector", "Connectors", false), ("jms", "ActiveMQ / JMS", "Connectors", true), ("ftp", "FTP / FTPS / SFTP", "Connectors", true),
     ("aws", "AWS", "Connectors", true), ("azure", "Azure", "Connectors", true), ("gcp", "Google Cloud", "Connectors", true), ("graphql", "GraphQL", "Connectors", false),
     ("grpc", "gRPC", "Connectors", false), ("soap", "SOAP / WSDL", "Connectors", true), ("keycloak", "Keycloak", "Connectors", true), ("ldap", "LDAP", "Connectors", true),
