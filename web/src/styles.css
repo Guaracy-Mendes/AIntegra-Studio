@@ -55,3 +55,4 @@ pre{background:#f6f7fa;border:1px solid var(--line);border-radius:6px;padding:8p
 .form{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}.form input{min-width:140px}.acts{white-space:nowrap;text-align:right}.acts button{margin-left:6px}
 code{font:12px ui-monospace,Menlo,monospace;background:#edf0f7;padding:1px 5px;border-radius:4px}.card .form{margin:0}
 .play input[type=range]{flex:1;accent-color:var(--accent)}.dot.queued{background:#dee2e6}
+.win.wide{width:640px}

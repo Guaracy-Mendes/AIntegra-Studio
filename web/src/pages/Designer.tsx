@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, addEdge, useNodesState, useEdgesState, useReactFlow,
   type Connection, type Edge, type Node, type NodeProps } from '@xyflow/react'
 import { api, type AgentDesc, type Json } from '../api'
 import { go } from '../App'
 
+const CodeEditor = lazy(() => import('../editor/CodeEditor'))
+const CODE_FIELDS: Record<string, string> = { script: 'javascript', condition: 'javascript', query: 'sql', expression: 'plaintext', goal: 'plaintext', system: 'plaintext' }
 const CONTAINERS = ['flow.loop', 'flow.try', 'flow.parallel']
 const catColor: Record<string, string> = { Triggers: '#2f9e44', 'Flow control': '#7048e8', Data: '#1971c2', 'API calls': '#e8590c', 'AI & Agents': '#c2255c', Connectors: '#0c8599', 'Mock & Test': '#868e96' }
 
@@ -179,6 +181,11 @@ function useDrag(init: { x: number; y: number }) {
 function JsonField({ label, value, onValid, rows = 6, hint }: { label: string; value: Json; onValid: (v: Json) => void; rows?: number; hint?: string }) {
   const [text, setText] = useState(JSON.stringify(value ?? {}, null, 2))
   const [err, setErr] = useState('')
+  // pick up edits made elsewhere (e.g. the code editor window) without disturbing the user's own typing
+  useEffect(() => {
+    let cur: unknown; try { cur = JSON.parse(text) } catch { return }
+    if (JSON.stringify(cur) !== JSON.stringify(value ?? {})) setText(JSON.stringify(value ?? {}, null, 2))
+  }, [value])
   return (
     <label className="fld">{label}{hint && <span className="muted"> {hint}</span>}
       <textarea rows={rows} spellCheck={false} value={text} className={err ? 'bad' : ''} onChange={e => {
@@ -196,12 +203,16 @@ function ConfigWindow({ node, agent, containers, onChange, onParent, onDelete, o
   const d = node.data.doc
   const props = agent?.config_schema?.properties ? Object.keys(agent.config_schema.properties).join(', ') : ''
   const parent = containers.find(c => c.id === d._parent)
+  const [editing, setEditing] = useState<string | null>(null)
+  const codeKeys = Object.keys(CODE_FIELDS).filter(k => typeof d.config?.[k] === 'string' || (agent?.config_schema?.properties && k in agent.config_schema.properties))
   return (
+    <>
     <div className="win" style={{ left: pos.x, top: pos.y }}>
       <div className="wh" onMouseDown={start}><b>{d.label || d.id}</b><span className="muted">{d.type}</span><button className="x" onClick={onClose}>×</button></div>
       <div className="wb">
         <label className="fld">Label<input value={d.label ?? ''} onChange={e => onChange(x => ({ ...x, label: e.target.value }))} /></label>
         <JsonField label="Configuration" hint={props ? `(${props}) — use \${prop.x}, \${secret.x}, \${body.x}` : ''} value={d.config} rows={9} onValid={v => onChange(x => ({ ...x, config: v }))} />
+        {codeKeys.length > 0 && <div className="row">{codeKeys.map(k => <button key={k} onClick={() => setEditing(k)}>Edit {k}…</button>)}</div>}
         <JsonField label="Map output to properties" hint='{"name": "$.body.field"}' value={d.mapToProperties ?? {}} rows={3} onValid={v => onChange(x => { const { mapToProperties, ...r } = x; return Object.keys(v).length ? { ...r, mapToProperties: v } : r })} />
         <div className="grid2">
           <label className="fld">Retry attempts<input type="number" min={1} value={d.retry?.max_attempts ?? 1} onChange={e => onChange(x => ({ ...x, retry: { backoff_ms: 500, ...x.retry, max_attempts: +e.target.value } }))} /></label>
@@ -215,6 +226,23 @@ function ConfigWindow({ node, agent, containers, onChange, onParent, onDelete, o
             {parent?.data.doc.type === 'flow.try' && <label className="fld">Lane<select value={d.lane ?? 'try'} onChange={e => onParent(parent.id, e.target.value)}><option>try</option><option>catch</option><option>finally</option></select></label>}
           </div>)}
         <div className="row"><button className="danger" onClick={onDelete}>Delete task</button><span className="muted">id: {d.id}</span></div>
+      </div>
+    </div>
+    {editing && <EditorWindow title={`${d.label || d.id} — ${editing}`} language={CODE_FIELDS[editing]} value={String(d.config?.[editing] ?? '')}
+      onChange={v => onChange(x => ({ ...x, config: { ...x.config, [editing]: v } }))} onClose={() => setEditing(null)} />}
+    </>
+  )
+}
+
+function EditorWindow({ title, language, value, onChange, onClose }: { title: string; language: string; value: string; onChange: (v: string) => void; onClose: () => void }) {
+  const { pos, start } = useDrag({ x: 280, y: 110 })
+  const [text, setText] = useState(value)
+  return (
+    <div className="win wide" style={{ left: pos.x, top: pos.y }}>
+      <div className="wh" onMouseDown={start}><b>{title}</b><span className="muted">{language}</span><button className="x" onClick={onClose}>×</button></div>
+      <div className="wb">
+        <Suspense fallback={<p className="muted">Loading editor…</p>}><CodeEditor value={text} language={language} onChange={v => { setText(v); onChange(v) }} /></Suspense>
+        <p className="muted">Scope: <code>body</code>, <code>headers</code>, <code>props</code>, <code>vars</code>, <code>item</code>, <code>log</code>. Changes apply to the task immediately; remember to Save the workflow.</p>
       </div>
     </div>
   )
