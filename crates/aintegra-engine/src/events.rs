@@ -49,6 +49,8 @@ impl EventHub {
         (replay, log.tx.subscribe())
     }
 
+    pub fn remove(&self, execution_id: &str) { self.logs.lock().unwrap().remove(execution_id); }
+
     pub fn events(&self, execution_id: &str) -> Vec<ExecEvent> {
         self.logs.lock().unwrap().get(execution_id).map(|l| l.events.clone()).unwrap_or_default()
     }

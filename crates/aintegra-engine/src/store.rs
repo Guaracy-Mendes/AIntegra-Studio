@@ -11,6 +11,8 @@ pub trait Persist: Send + Sync {
     fn exec(&self, e: &Execution);
     fn task(&self, t: &TaskRun);
     fn event(&self, e: &aintegra_core::ExecEvent);
+    /// Executions removed by retention (tasks and events go with them).
+    fn purge(&self, _ids: &[String]) {}
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,6 +86,18 @@ impl RunStore {
     pub fn list_execs(&self, f: impl Fn(&Execution) -> bool, limit: usize) -> Vec<Execution> {
         let g = self.inner.read().unwrap();
         g.order.iter().rev().filter_map(|id| g.execs.get(id)).filter(|e| f(e)).take(limit).cloned().collect()
+    }
+    /// Remove finished executions that ended before `cutoff`; returns their ids.
+    pub fn purge_finished_before(&self, cutoff: DateTime<Utc>) -> Vec<String> {
+        let ids: Vec<String> = {
+            let mut g = self.inner.write().unwrap();
+            let old: Vec<String> = g.execs.values().filter(|e| e.status != ExecStatus::Running && e.ended_at.map(|t| t < cutoff).unwrap_or(false)).map(|e| e.id.clone()).collect();
+            for id in &old { g.execs.remove(id); g.tasks.remove(id); }
+            g.order.retain(|i| !old.contains(i));
+            old
+        };
+        if !ids.is_empty() { if let Some(p) = self.p() { p.purge(&ids); } }
+        ids
     }
     pub fn put_task(&self, t: TaskRun) { if let Some(p) = self.p() { p.task(&t); } self.inner.write().unwrap().tasks.entry(t.execution_id.clone()).or_default().push(t); }
     pub fn update_task(&self, exec_id: &str, id: &str, f: impl FnOnce(&mut TaskRun)) {

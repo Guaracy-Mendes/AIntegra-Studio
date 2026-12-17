@@ -311,3 +311,15 @@ async fn ai_agent_step_limit_and_tool_errors_are_handled() {
     let w = wf(json!({"nodes":[{"id":"a","type":"ai.agent","config":{"model":"m","goal":"x","tools":[{"name":"t","agent":"ai.agent"}]}}]}));
     assert!(w.validate(&e.registry).iter().any(|i| i.message.contains("cannot be a tool")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_purges_old_finished_executions_only() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"t","type":"trigger.manual"}]}));
+    let old = e.run(RunRequest::new(w.clone(), json!({}))).await.execution_id;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let fresh = e.run(RunRequest::new(w, json!({}))).await.execution_id;
+    assert_eq!(e.purge_older_than(std::time::Duration::from_millis(15)), 1); // only the older one is past the cutoff
+    assert!(e.store.get_exec(&old).is_none() && e.store.tasks(&old).is_empty() && e.hub.events(&old).is_empty());
+    assert!(e.store.get_exec(&fresh).is_some());
+}

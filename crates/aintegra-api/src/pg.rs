@@ -58,7 +58,7 @@ impl Crypto {
 enum Op {
     Exec(Execution), Task(TaskRun), Event(ExecEvent),
     Workflow(WorkflowRec), WorkflowDel(String), Var(Variable), VarDel(String),
-    Deps(Vec<Deployment>), Audit(Audit), Cat(String, CatVersion),
+    Deps(Vec<Deployment>), Audit(Audit), Cat(String, CatVersion), Purge(Vec<String>),
 }
 
 pub struct Pg { pool: PgPool, tx: mpsc::UnboundedSender<Op>, crypto: Arc<Crypto> }
@@ -227,6 +227,10 @@ async fn apply(c: &mut sqlx::PgConnection, op: &Op, crypto: &Crypto) -> Result<(
         Op::Deps(ds) => { for d in ds { sqlx::query("INSERT INTO deployment(id,workflow_id,version,env,status,route_bundle_hash,deployed_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET status=$5")
             .bind(&d.id).bind(&d.workflow_id).bind(d.version as i32).bind(&d.env).bind(&d.status).bind(&d.route_bundle_hash).bind(d.deployed_at).execute(&mut *c).await?; } }
         Op::Audit(a) => { sqlx::query("INSERT INTO audit_log(ts,actor,action,target) VALUES($1,$2,$3,$4)").bind(a.ts).bind(&a.actor).bind(&a.action).bind(&a.target).execute(c).await?; }
+        Op::Purge(ids) => {
+            sqlx::query("DELETE FROM task_event WHERE execution_id = ANY($1)").bind(ids).execute(&mut *c).await?;
+            sqlx::query("DELETE FROM execution WHERE id = ANY($1)").bind(ids).execute(&mut *c).await?;
+        }
         Op::Cat(id, v) => { sqlx::query("INSERT INTO catalog_version(id,version,uploaded_at,hash,catalog) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
             .bind(id).bind(v.version as i32).bind(v.uploaded_at).bind(&v.hash).bind(json!(v.catalog)).execute(c).await?; }
     }
@@ -237,6 +241,7 @@ impl Persist for Pg {
     fn exec(&self, e: &Execution) { let _ = self.tx.send(Op::Exec(e.clone())); }
     fn task(&self, t: &TaskRun) { let _ = self.tx.send(Op::Task(t.clone())); }
     fn event(&self, e: &ExecEvent) { let _ = self.tx.send(Op::Event(e.clone())); }
+    fn purge(&self, ids: &[String]) { let _ = self.tx.send(Op::Purge(ids.to_vec())); }
 }
 impl MetaStore for Pg {
     fn workflow(&self, w: &WorkflowRec) { let _ = self.tx.send(Op::Workflow(w.clone())); }

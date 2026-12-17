@@ -15,6 +15,7 @@ use axum::{
 };
 use chrono::Utc;
 use db::*;
+use sha2::Sha256;
 use futures::Stream;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -351,6 +352,18 @@ async fn ingress(State(s): State<AppState>, method: Method, Path(path): Path<Str
         })
     };
     let Some((dep, doc)) = found else { return ApiError::not_found("webhook route").into_response(); };
+    // optional trigger authentication: `secret` (literal or `${secret.name}`) via header or HMAC signature
+    let cfg_secret = serde_json::from_value::<Workflow>(doc.clone()).ok().and_then(|w| w.trigger().and_then(|t| t.config.get("secret").and_then(|v| v.as_str()).map(String::from))).filter(|x| !x.is_empty());
+    if let Some(raw) = cfg_secret {
+        let (vars, globals, secrets) = variables_for(&s, &dep.workflow_id);
+        let ctx = aintegra_core::expr::ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
+        let resolved = aintegra_core::expr::Interp::new(&ctx).resolve_str(&raw, &mut Default::default()).ok().and_then(|v| v.as_str().map(String::from));
+        match resolved {
+            Some(sec) if verify_webhook(&sec, &headers, &body) => {}
+            Some(_) => return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "invalid webhook secret or signature").into_response(),
+            None => return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "CONFIG_ERROR", "webhook secret cannot be resolved").into_response(),
+        }
+    }
     let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let payload = if body.is_empty() { Value::Null } else if ct.contains("json") { serde_json::from_slice(&body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into())) } else { Value::String(String::from_utf8_lossy(&body).into()) };
     let hdrs: Map<String, Value> = headers.iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), json!(v)))).collect();
@@ -501,14 +514,15 @@ async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum
     let given = bearer.or(query).unwrap_or_default();
     let eq = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0; // constant time
     let mut role = s.api_token.as_ref().filter(|t| eq(&given, t)).map(|_| Role::Admin);
-    for (_, r, t) in s.tokens.iter() { if eq(&given, t) { role = Some(role.map_or(*r, |x| x.max(*r))); } }
+    let mut actor = "api-token".to_string();
+    for (name, r, t) in s.tokens.iter() { if eq(&given, t) && role.map_or(true, |x| *r > x) { role = Some(*r); actor = name.clone(); } }
     let Some(role) = role else { return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid API token").into_response() };
     let path = req.uri().path();
     let read = req.method() == Method::GET || (req.method() == Method::POST && path.ends_with("/validate"));
     let admin_only = path.ends_with("/reveal") || path.ends_with("/deploy") || path == "/v1/audit";
     let need = if admin_only { Role::Admin } else if read { Role::Viewer } else { Role::Editor };
     if role < need { return ApiError::new(StatusCode::FORBIDDEN, "FORBIDDEN", format!("this action needs the {} role", if need == Role::Admin { "admin" } else { "editor" })).into_response(); }
-    next.run(req).await
+    ACTOR.scope(actor, next.run(req)).await
 }
 
 /// Prometheus text exposition, computed from the run store on scrape.
@@ -528,4 +542,19 @@ async fn metrics(State(s): State<AppState>) -> impl IntoResponse {
     let g = s.db.inner.read().unwrap();
     out += &format!("# TYPE aintegra_workflows gauge\naintegra_workflows {}\n# TYPE aintegra_active_deployments gauge\naintegra_active_deployments {}\n", g.workflows.len(), g.deployments.iter().filter(|d| d.status == "active").count());
     ([("content-type", "text/plain; version=0.0.4")], out)
+}
+
+/// `X-Webhook-Secret: <secret>` or an HMAC-SHA256 of the raw body in `X-Hub-Signature-256` / `X-Signature` (`sha256=<hex>`).
+fn verify_webhook(secret: &str, headers: &HeaderMap, body: &[u8]) -> bool {
+    use hmac::{Hmac, KeyInit, Mac};
+    let eq = |a: &[u8], b: &[u8]| a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
+    if let Some(v) = headers.get("x-webhook-secret").and_then(|v| v.to_str().ok()) { if eq(v.as_bytes(), secret.as_bytes()) { return true; } }
+    for h in ["x-hub-signature-256", "x-signature"] {
+        let Some(sig) = headers.get(h).and_then(|v| v.to_str().ok()) else { continue };
+        let Ok(raw) = hex::decode(sig.trim().trim_start_matches("sha256=")) else { continue };
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else { continue };
+        mac.update(body);
+        if mac.verify_slice(&raw).is_ok() { return true; }
+    }
+    false
 }

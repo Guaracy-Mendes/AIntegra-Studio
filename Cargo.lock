@@ -125,6 +125,7 @@ dependencies = [
  "cron",
  "futures",
  "hex",
+ "hmac 0.13.0",
  "http-body-util",
  "rand 0.10.5",
  "reqwest",

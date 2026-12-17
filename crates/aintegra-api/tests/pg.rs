@@ -52,7 +52,7 @@ async fn state_survives_restart_and_secrets_are_encrypted_at_rest() {
     let st2 = AppState::new();
     let pg2 = Pg::connect(&url, Crypto::from_secret("test-master-key")).await.unwrap();
     pg2.attach(&st2).await.unwrap();
-    let base2 = serve(app(st2)).await;
+    let base2 = serve(app(st2.clone())).await;
     let list: Value = c.get(format!("{base2}/v1/workflows")).send().await.unwrap().json().await.unwrap();
     assert_eq!(list["items"][0]["name"], "durable");
     assert_eq!(list["items"][0]["latest_version"], 1);
@@ -70,6 +70,15 @@ async fn state_survives_restart_and_secrets_are_encrypted_at_rest() {
     assert_eq!(run2["output"]["k"], "••••••");
     let (_, vars) = (0, c.get(format!("{base2}/v1/variables")).send().await.unwrap().json::<Value>().await.unwrap());
     assert_eq!(vars["items"][0]["value"], "••••••");
+
+    // retention removes executions from memory and the database
+    pg2.flush().await;
+    assert!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution").fetch_one(&pool).await.unwrap() >= 2);
+    assert!(st2.engine.purge_older_than(std::time::Duration::ZERO) >= 2);
+    pg2.flush().await;
+    for t in ["execution", "task_run", "task_event"] {
+        assert_eq!(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {t}"))).fetch_one(&pool).await.unwrap(), 0, "{t} not purged");
+    }
 
     // a wrong master key cannot read the secret
     let st3 = AppState::new();

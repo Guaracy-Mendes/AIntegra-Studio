@@ -7,15 +7,26 @@ async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("AINTEGRA_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let state = AppState::new();
+    let mut pg_handle = None;
     // Durable mode when DATABASE_URL is set; otherwise everything lives in memory.
     if let Ok(url) = std::env::var("DATABASE_URL") {
         let pg = aintegra_api::pg::Pg::connect(&url, aintegra_api::pg::Crypto::from_env()?).await?;
         pg.attach(&state).await?;
+        pg_handle = Some(pg);
         tracing::info!("persistence: PostgreSQL");
     } else {
         tracing::warn!("DATABASE_URL not set: running in memory, data is lost on restart");
     }
     aintegra_api::scheduler::spawn(state.clone());
+    // retention: finished executions older than AINTEGRA_RETENTION_DAYS (default 30; 0 = keep forever)
+    let days: u64 = std::env::var("AINTEGRA_RETENTION_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    if days > 0 {
+        let engine = state.engine.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop { t.tick().await; let n = engine.purge_older_than(std::time::Duration::from_secs(days * 86_400)); if n > 0 { tracing::info!("retention: removed {n} execution(s) older than {days} day(s)"); } }
+        });
+    }
     let mut router = app(state);
     // Serve the built web UI (no external assets) when present.
     let web = std::env::var("AINTEGRA_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
@@ -24,6 +35,13 @@ async fn main() -> anyhow::Result<()> {
         router = router.fallback_service(ServeDir::new(&web).fallback(ServeFile::new(format!("{web}/index.html"))));
     }
     tracing::info!("AIntegra API listening on http://{addr}");
-    axum::serve(listener, router.layer(tower_http::cors::CorsLayer::permissive())).await?;
+    // stop on Ctrl-C / SIGTERM, then let the background writer drain so no accepted change is lost
+    let shutdown = async {
+        let term = async { #[cfg(unix)] { if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) { s.recv().await; } } #[cfg(not(unix))] std::future::pending::<()>().await };
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term => {} }
+        tracing::info!("shutting down");
+    };
+    axum::serve(listener, router.layer(tower_http::cors::CorsLayer::permissive())).with_graceful_shutdown(shutdown).await?;
+    if let Some(pg) = pg_handle { pg.flush().await; }
     Ok(())
 }

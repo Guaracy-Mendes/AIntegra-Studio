@@ -129,6 +129,14 @@ impl Engine {
         Self { registry, script, hub: Arc::new(EventHub::new()), store: Arc::new(RunStore::new()), cancels: Default::default() }
     }
 
+    /// Delete finished executions older than `max_age` (memory and, through `Persist`, the database).
+    pub fn purge_older_than(&self, max_age: Duration) -> usize {
+        let cutoff = Utc::now() - chrono::Duration::from_std(max_age).unwrap_or_else(|_| chrono::Duration::days(36500));
+        let ids = self.store.purge_finished_before(cutoff);
+        for id in &ids { self.hub.remove(id); }
+        ids.len()
+    }
+
     /// Request cancellation; running tasks are aborted at the next await point.
     pub fn cancel(&self, execution_id: &str) -> bool {
         self.cancels.lock().unwrap().get(execution_id).map(|tx| tx.send(true).is_ok()).unwrap_or(false)

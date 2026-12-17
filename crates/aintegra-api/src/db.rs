@@ -57,6 +57,11 @@ pub struct Inner {
     pub audit: Vec<Audit>,
 }
 
+tokio::task_local! {
+    /// Who is making the current request (set by the auth middleware).
+    pub static ACTOR: String;
+}
+
 #[derive(Default)]
 pub struct Db { pub inner: RwLock<Inner> }
 
@@ -77,7 +82,8 @@ pub fn content_hash(v: &Value) -> String {
 
 impl Inner {
     pub fn audit(&mut self, action: &str, target: &str) {
-        let a = Audit { ts: Utc::now(), action: action.into(), target: target.into(), actor: "local-admin".into() };
+        let actor = ACTOR.try_with(|a| a.clone()).unwrap_or_else(|_| "local-admin".into());
+        let a = Audit { ts: Utc::now(), action: action.into(), target: target.into(), actor };
         if let Some(m) = &self.meta { m.audit(&a); }
         self.audit.push(a);
     }

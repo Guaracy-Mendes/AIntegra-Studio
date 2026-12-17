@@ -248,3 +248,37 @@ async fn rabbit_trigger_starts_one_execution_per_message() {
     assert_eq!(got, vec![1, 2, 3]);
     assert!(ex["items"].as_array().unwrap().iter().all(|e| e["trigger"] == "rabbitmq"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webhook_secret_accepts_header_or_hmac_signature_only() {
+    use hmac::{Hmac, KeyInit, Mac};
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"id":"","name":"hook_key","scope":"global","secure":true,"value":"whsec-1"})).await;
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"signed","nodes":[
+        {"id":"t","type":"trigger.webhook","config":{"path":"/signed","secret":"${secret.hook_key}"}},{"id":"r","type":"flow.respond","config":{"body":{"ok":true}}}],"edges":[["t","r"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    let url = format!("{base}/hooks/signed");
+    let body = r#"{"a":1}"#;
+    assert_eq!(c.post(&url).body(body).send().await.unwrap().status(), 401);
+    assert_eq!(c.post(&url).header("x-webhook-secret", "wrong").body(body).send().await.unwrap().status(), 401);
+    assert_eq!(c.post(&url).header("x-webhook-secret", "whsec-1").body(body).send().await.unwrap().status(), 200);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"whsec-1").unwrap(); mac.update(body.as_bytes());
+    let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+    assert_eq!(c.post(&url).header("x-hub-signature-256", &sig).body(body).send().await.unwrap().status(), 200);
+    assert_eq!(c.post(&url).header("x-hub-signature-256", &sig).body(r#"{"a":2}"#).send().await.unwrap().status(), 401); // body tampered
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_records_who_did_it() {
+    let mut st = AppState::new();
+    st.tokens = std::sync::Arc::new(vec![("alice".into(), aintegra_api::Role::Admin, "ta".into())]);
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let h = |b: reqwest::RequestBuilder| b.header("authorization", "Bearer ta").header("content-type", "application/json");
+    h(c.post(format!("{base}/v1/variables"))).body(r#"{"id":"","name":"x","scope":"global","secure":false,"value":1}"#).send().await.unwrap();
+    let a: Value = h(c.get(format!("{base}/v1/audit"))).send().await.unwrap().json().await.unwrap();
+    assert_eq!((a["items"][0]["action"].clone(), a["items"][0]["actor"].clone()), (json!("variable.create"), json!("alice")));
+}

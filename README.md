@@ -43,7 +43,11 @@ generated `.aintegra-master.key` — back it up).
 ## Security
 
 `AINTEGRA_TOKENS="alice:admin:tok1,bob:editor:tok2,carol:viewer:tok3"` adds role-based tokens (viewer = read-only, editor = change and run,
-admin = also reveal secrets, deploy, audit log). `/metrics` exposes Prometheus counters.
+admin = also reveal secrets, deploy, audit log). `/metrics` exposes Prometheus counters. Audit entries record the token name. Webhook triggers accept a `secret`
+(literal or `${secret.name}`): callers send `X-Webhook-Secret` or an HMAC-SHA256 body signature in `X-Hub-Signature-256`.
+
+Retention: finished executions older than `AINTEGRA_RETENTION_DAYS` (default 30, `0` = keep) are purged hourly, in memory and in PostgreSQL.
+On SIGTERM/Ctrl-C the server drains the database writer before exiting.
 
 Set `AINTEGRA_API_TOKEN` (admin) to require `Authorization: Bearer <token>` on `/v1/*` (the UI asks for it once). Webhook ingress
 (`/hooks/*`) and `/healthz` stay open; webhooks are expected to carry their own authentication.
