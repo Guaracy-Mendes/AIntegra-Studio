@@ -1,6 +1,7 @@
 //! Native Rust agents (format, data, http, flow, ai) and the default registry.
 pub mod ai;
 pub mod data;
+pub mod db;
 pub mod flow;
 pub mod format;
 pub mod http;
@@ -15,6 +16,7 @@ pub fn default_registry() -> Registry {
     http::register(&mut r);
     flow::register(&mut r);
     ai::register(&mut r);
+    db::register(&mut r);
     planned::declare_all(&mut r);
     r
 }

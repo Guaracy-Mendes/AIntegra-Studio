@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 pub fn register(r: &mut Registry) {
-    r.register(SetProp).register(MapAgent).register(ScriptAgent).register(FilterAgent).register(ValidateAgent).register(AssertAgent);
+    r.register(Transform).register(SetProp).register(MapAgent).register(ScriptAgent).register(FilterAgent).register(ValidateAgent).register(AssertAgent);
 }
 
 /// Scope handed to scripts: the envelope plus execution props/vars and loop scope.
@@ -30,6 +30,33 @@ pub async fn run_script(ctx: &AgentCtx, code: &str, scope: Value) -> Result<aint
 fn script_cfg(ctx: &AgentCtx, key: &str) -> Result<String, AgentError> {
     let raw = ctx.require_str(key)?.trim().to_string();
     Ok(if raw.starts_with("{{") && raw.ends_with("}}") { raw[2..raw.len() - 2].trim().to_string() } else { raw })
+}
+
+// ---- JSONata transform ----
+/// `data.transform`: evaluate a JSONata expression against the body (the result becomes the new body).
+pub struct Transform;
+#[async_trait]
+impl Agent for Transform {
+    fn descriptor(&self) -> AgentDescriptor {
+        AgentDescriptor::new("data.transform", "Transform (JSONata)", "Data", "Reshape the body with a JSONata expression")
+            .schema(json!({"type":"object","required":["expression"],"properties":{"expression":{"type":"string"}}})).raw(&["expression"])
+    }
+    fn validate(&self, c: &Value) -> Result<(), Vec<String>> {
+        match c.get("expression").and_then(|e| e.as_str()) {
+            None | Some("") => Err(vec!["`expression` is required".into()]),
+            Some(e) => jsonata_core::Expression::compile(e).map(|_| ()).map_err(|e| vec![format!("invalid JSONata: {e}")]),
+        }
+    }
+    async fn execute(&self, ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
+        let src = ctx.require_str("expression")?.to_string();
+        let body = input.body.clone();
+        let out = tokio::task::spawn_blocking(move || -> Result<Value, AgentError> {
+            let e = jsonata_core::Expression::compile(&src).map_err(|e| AgentError::new("TRANSFORM_ERROR", format!("invalid JSONata: {e}")))?;
+            let r = e.evaluate(&jsonata_core::value::JValue::from(body)).map_err(|e| AgentError::new("TRANSFORM_ERROR", e.to_string()))?;
+            serde_json::to_value(&r).map_err(|e| AgentError::new("TRANSFORM_ERROR", e.to_string()))
+        }).await.map_err(|e| AgentError::new("TRANSFORM_ERROR", e.to_string()))??;
+        Ok(input.with_body(out))
+    }
 }
 
 // ---- set property ----
@@ -141,6 +168,22 @@ impl Agent for AssertAgent {
 
 #[allow(dead_code)]
 fn _unused(_: &dyn ScriptRuntime) {}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::*;
+    use crate::testutil::ctx;
+    #[tokio::test] async fn jsonata_reshapes_and_aggregates() {
+        let input = Envelope::new("e", json!({"orders":[{"product":"Laptop","price":1200},{"product":"Mouse","price":25}]}));
+        let o = Transform.execute(&ctx(json!({"expression":"{ \"expensive\": orders[price > 100].product, \"total\": $sum(orders.price) }"})), input).await.unwrap();
+        assert_eq!(o.body, json!({"expensive":"Laptop","total":1225}));
+    }
+    #[test] fn validate_catches_syntax_errors() {
+        assert!(Transform.validate(&json!({"expression":"orders["})).is_err());
+        assert!(Transform.validate(&json!({})).is_err());
+        assert!(Transform.validate(&json!({"expression":"a.b"})).is_ok());
+    }
+}
 
 #[cfg(test)]
 mod tests {
