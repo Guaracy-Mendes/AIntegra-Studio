@@ -270,4 +270,4 @@ Code + tests + docs; schema/OpenAPI updated; accessibility checked (UI); telemet
 | Connectors (real, tested) | HTTP, webhook.out, GraphQL, SOAP, PostgreSQL, PGVector, Redis, RabbitMQ publish/get |
 | Editor | Monaco bundled locally (offline) in a code window for script/condition/query |
 | Auth, observability, RAG, REST presets | JWT/OIDC bearer login with role claims, OTLP trace export, `traceparent` propagation, `ai.rag`, Ctrl+K palette, Elasticsearch/Stripe/Zendesk/ServiceNow/WhatsApp/Kafka REST proxy/Keycloak/Neo4j HTTP/GCP/Azure presets, AWS S3/SQS/SNS with SigV4 (verified against the AWS doc vector) | Done |
-| Not started | Camel runtime (JVM) + gRPC bridge, Native Kafka protocol, SFTP, MongoDB, LDAP, JMS, SMPP, Asterisk, gRPC connectors (need real servers to test), JWKS integration test |
+| Not started | Camel runtime (JVM) + gRPC bridge, Native Kafka protocol, SFTP (file watcher for local folders done), MongoDB, LDAP, JMS, SMPP, Asterisk, gRPC connectors (need real servers to test), JWKS integration test |

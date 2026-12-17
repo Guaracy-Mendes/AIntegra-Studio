@@ -12,6 +12,7 @@ pub fn register(r: &mut Registry) {
         ("trigger.manual", "Manual", "Run from the UI or API"),
         ("trigger.schedule", "Schedule", "Cron or interval"),
         ("trigger.wf", "Workflow event", "Started by another workflow"),
+        ("trigger.file", "File watcher", "One execution per file appearing in a folder (dir, pattern, poll_ms, after: delete|move)"),
         ("trigger.rabbit", "RabbitMQ consumer", "One execution per message taken from a queue (url, queue, poll_ms)"),
     ] { r.register(Trigger { id, label, desc }); }
     r.register(Respond).register(Delay).register(MockSource);

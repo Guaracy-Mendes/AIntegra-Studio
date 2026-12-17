@@ -330,3 +330,26 @@ async fn finished_executions_are_exported_as_otlp_traces() {
     assert!(spans[1..].iter().all(|s| s["traceId"] == root["traceId"] && s["parentSpanId"] == root["spanId"]));
     assert_eq!(root["traceId"].as_str().unwrap().len(), 32);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_trigger_runs_once_per_matching_file() {
+    let dir = std::env::temp_dir().join(format!("aintegra-file-{}", aintegra_core::new_id("t")));
+    std::fs::create_dir_all(&dir).unwrap();
+    let st = AppState::new();
+    aintegra_api::scheduler::spawn(st.clone());
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"files","mode":"async","nodes":[
+        {"id":"t","type":"trigger.file","config":{"dir": dir.to_string_lossy(), "pattern":"*.csv","poll_ms":100}},{"id":"m","type":"data.map","config":{"mapping":{"n":"${body.name}","c":"${body.content}"}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    std::fs::write(dir.join("a.csv"), "x,y\n1,2").unwrap();
+    std::fs::write(dir.join("b.csv"), "x,y\n3,4").unwrap();
+    std::fs::write(dir.join("skip.txt"), "no").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let ex = jget(&c, &format!("{base}/v1/executions?workflow_id={id}")).await;
+    assert_eq!(ex["items"].as_array().unwrap().len(), 2, "{ex}");
+    assert!(dir.join("skip.txt").exists() && !dir.join("a.csv").exists()); // only matching files are claimed, and each only once
+    let _ = std::fs::remove_dir_all(&dir);
+}

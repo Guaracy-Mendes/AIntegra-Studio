@@ -41,10 +41,10 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
             slots.retain(|id, _| active.iter().any(|a| &a.0 == id));
             for (dep_id, wf_id, version, env, doc) in active {
                 let Ok(wf) = serde_json::from_value::<Workflow>(doc.clone()) else { continue };
-                let Some(t) = wf.trigger().filter(|t| matches!(t.type_id.as_str(), "trigger.schedule" | "trigger.rabbit")) else { continue };
-                let rabbit = t.type_id == "trigger.rabbit";
+                let Some(t) = wf.trigger().filter(|t| matches!(t.type_id.as_str(), "trigger.schedule" | "trigger.rabbit" | "trigger.file")) else { continue };
+                let (rabbit, file) = (t.type_id == "trigger.rabbit", t.type_id == "trigger.file");
                 // queue consumers poll at `poll_ms` (default 1s); schedules use cron / interval_ms
-                let Some(p) = (if rabbit { Some(Plan::Every(Duration::from_millis(t.config.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(1000).max(100)))) } else { plan(&t.config) }) else { continue };
+                let Some(p) = (if rabbit || file { Some(Plan::Every(Duration::from_millis(t.config.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(1000).max(100)))) } else { plan(&t.config) }) else { continue };
                 let slot = match slots.get_mut(&dep_id) {
                     Some(s) => s,
                     None => { let Some(n) = next_after(&p, now) else { continue }; slots.entry(dep_id.clone()).or_insert(Slot { next: n, running: None }) }
@@ -52,6 +52,12 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
                 if now < slot.next { continue; }
                 slot.next = next_after(&p, now).unwrap_or(now + chrono::Duration::days(1));
                 if slot.running.as_ref().map(|h| !h.is_finished()).unwrap_or(false) { tracing::warn!("schedule for {wf_id} skipped: previous run still active"); continue; }
+                if file {
+                    let (st, cfg) = (state.clone(), t.config.clone());
+                    let (wf_id2, doc2, env2) = (wf_id.clone(), doc.clone(), env.clone());
+                    slot.running = Some(tokio::spawn(async move { poll_dir(st, cfg, wf_id2, doc2, version, env2).await }));
+                    continue;
+                }
                 if rabbit {
                     let st = state.clone();
                     let cfg = t.config.clone();
@@ -88,9 +94,55 @@ async fn poll_queue(state: AppState, cfg: serde_json::Value, wf_id: String, doc:
     }
 }
 
+/// `*`-glob match on a file name (`*.csv`, `order-*.json`, `*`).
+fn glob(pat: &str, name: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 { return pat == name; }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !name.starts_with(first) || !name.ends_with(last) || name.len() < first.len() + last.len() { return false; }
+    let mut at = first.len();
+    let end = name.len() - last.len();
+    for mid in &parts[1..parts.len() - 1] { match name[at..end].find(mid) { Some(i) => at += i + mid.len(), None => return false } }
+    true
+}
+
+/// Each matching file is claimed by moving it into `processed_dir` (default `<dir>/.processed`) before the
+/// execution starts, so a file is never run twice even if several nodes watch the same folder. `after: delete`
+/// removes the claimed copy once the run ends. Body: `{name, path, size, content}` (text, or base64 when binary).
+async fn poll_dir(state: AppState, cfg: serde_json::Value, wf_id: String, doc: serde_json::Value, version: u32, env: String) {
+    use base64::Engine as _;
+    let Some(dir) = cfg["dir"].as_str().map(std::path::PathBuf::from) else { tracing::error!("trigger.file for {wf_id}: `dir` is required"); return };
+    let pat = cfg["pattern"].as_str().unwrap_or("*").to_string();
+    let done = cfg["processed_dir"].as_str().map(std::path::PathBuf::from).unwrap_or_else(|| dir.join(".processed"));
+    let delete = cfg["after"].as_str() == Some("delete");
+    let Ok(rd) = std::fs::read_dir(&dir) else { tracing::warn!("trigger.file for {wf_id}: cannot read {}", dir.display()); return };
+    let mut files: Vec<_> = rd.filter_map(|e| e.ok()).filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false) && e.file_name().to_str().map(|n| !n.starts_with('.') && glob(&pat, n)).unwrap_or(false)).collect();
+    files.sort_by_key(|e| e.file_name());
+    for f in files.into_iter().take(50) {
+        let name = f.file_name().to_string_lossy().to_string();
+        if f.metadata().map(|m| m.len() > 10 * 1024 * 1024).unwrap_or(true) { tracing::warn!("trigger.file: {name} skipped (over 10 MB)"); continue; }
+        if std::fs::create_dir_all(&done).is_err() { return; }
+        let claimed = done.join(format!("{}-{name}", chrono::Utc::now().timestamp_millis()));
+        if std::fs::rename(f.path(), &claimed).is_err() { continue; } // someone else claimed it
+        let Ok(bytes) = std::fs::read(&claimed) else { continue };
+        let body = match String::from_utf8(bytes.clone()) { Ok(t) => json!({"name": name, "path": f.path().to_string_lossy(), "size": bytes.len(), "content": t, "encoding": "utf8"}),
+            Err(_) => json!({"name": name, "path": f.path().to_string_lossy(), "size": bytes.len(), "content": base64::engine::general_purpose::STANDARD.encode(&bytes), "encoding": "base64"}) };
+        match crate::request(&state, &wf_id, &doc, version, &env, "file", body, Default::default(), false) {
+            Ok(req) => { let s = state.engine.start(req); let _ = s.handle.await; }
+            Err(_) => return,
+        }
+        if delete { let _ = std::fs::remove_file(&claimed); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn globs() {
+        assert!(glob("*.csv", "a.csv") && glob("*", "x") && glob("in-*.json", "in-7.json") && glob("a*b*c", "aXbYc"));
+        assert!(!glob("*.csv", "a.txt") && !glob("in-*.json", "out-7.json") && !glob("a*b*c", "acb"));
+    }
     #[test]
     fn plans_parse() {
         assert!(matches!(plan(&json!({"interval_ms": 500})), Some(Plan::Every(_))));

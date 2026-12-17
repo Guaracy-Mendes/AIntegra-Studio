@@ -48,6 +48,11 @@ static PRESETS: &[Preset] = &[
     Preset { id: "azure", label: "Azure", desc: "Blob storage and Service Bus REST (SAS or bearer token)", auth: Auth::Optional, default_base: "", base_from: "", ops: &[
         op("blob_get", "GET", "/{container}/{blob}", Body::None), op("blob_put", "PUT", "/{container}/{blob}", Body::Raw),
         op("servicebus_send", "POST", "/{queue}/messages", Body::Json)] },
+    Preset { id: "asterisk", label: "Asterisk (ARI)", desc: "Originate and control calls through the Asterisk REST Interface", auth: Auth::Basic, default_base: "", base_from: "", ops: &[
+        op("originate", "POST", "/ari/channels", Body::Json), op("list_channels", "GET", "/ari/channels", Body::None),
+        op("hangup", "DELETE", "/ari/channels/{channel_id}", Body::None), op("play", "POST", "/ari/channels/{channel_id}/play", Body::Json)] },
+    Preset { id: "xdm", label: "X / Twitter DM", desc: "Send and read direct messages (X API v2, bearer token)", auth: Auth::Bearer, default_base: "https://api.x.com", base_from: "", ops: &[
+        op("send_dm", "POST", "/2/dm_conversations/with/{participant_id}/messages", Body::Json), op("list_events", "GET", "/2/dm_events", Body::None)] },
 ];
 
 pub fn register(r: &mut Registry) { for p in PRESETS { r.register(PresetAgent(p)); } }
@@ -228,6 +233,14 @@ mod tests {
         assert!(r[2].starts_with("POST /v1/projects/p/topics/t:publish ") && r[2].contains("Bearer ya29"), "{}", r[2]);
         assert!(r[3].starts_with("PUT /c/a.txt?sv=2024 ") && r[3].to_lowercase().contains("x-ms-blob-type: blockblob") && r[3].ends_with("hello"), "{}", r[3]);
         assert!(r[4].starts_with("POST /realms/r/protocol/openid-connect/token ") && r[4].contains("grant_type=client_credentials"), "{}", r[4]);
+    }
+    #[tokio::test] async fn asterisk_and_x_shapes() {
+        let (u, seen) = stub(r#"{}"#).await;
+        run("asterisk", json!({"operation":"originate","base_url":u,"username":"ari","password":"pw","params":{"api_key_unused":"x"},"body":{"endpoint":"PJSIP/100","app":"hello"}})).await.unwrap();
+        run("xdm", json!({"operation":"send_dm","base_url":u,"token":"t","params":{"participant_id":"42"},"body":{"text":"hi"}})).await.unwrap();
+        let r = seen.lock().unwrap().clone();
+        assert!(r[0].starts_with("POST /ari/channels?api_key_unused=x ") && r[0].contains("Basic "), "{}", r[0]);
+        assert!(r[1].starts_with("POST /2/dm_conversations/with/42/messages ") && r[1].contains("Bearer t"), "{}", r[1]);
     }
     #[tokio::test] async fn config_errors_are_clear() {
         assert!(run("stripe", json!({"operation":"nope","api_key":"k"})).await.unwrap_err().message.contains("unknown operation"));
