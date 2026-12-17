@@ -679,3 +679,24 @@ async fn grpc_bridge_serves_tls() {
         let codec = tonic_prost::ProstCodec::<aintegra_api::grpc::ExecuteRequest, aintegra_api::grpc::ExecuteResponse>::default();
         g.unary(tonic::Request::new(aintegra_api::grpc::ExecuteRequest::default()), "/aintegra.Bridge/Execute".parse().unwrap(), codec).await.is_err() }); }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_bridge_requires_a_client_certificate_when_configured() {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let addr = l.local_addr().unwrap(); drop(l);
+    aintegra_api::grpc::spawn_tls(AppState::new(), addr, Some(aintegra_api::grpc::Tls { cert: format!("{dir}/grpc-test.crt"), key: format!("{dir}/grpc-test.key"), client_ca: Some(format!("{dir}/mtls-ca.crt")) }));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let rd = |f: &str| std::fs::read(format!("{dir}/{f}")).unwrap();
+    let call = |tls: ClientTlsConfig| async move {
+        let ch = Endpoint::from_shared(format!("https://localhost:{}", addr.port())).unwrap().tls_config(tls).unwrap().connect().await.map_err(|e| e.to_string())?;
+        let mut g = tonic::client::Grpc::new(ch);
+        g.ready().await.map_err(|e| e.to_string())?;
+        let codec = tonic_prost::ProstCodec::<aintegra_api::grpc::ExecuteRequest, aintegra_api::grpc::ExecuteResponse>::default();
+        g.unary(tonic::Request::new(aintegra_api::grpc::ExecuteRequest { agent_type: "data.transform".into(), request_json: json!({"body": 1, "config": {"expression": "$"}}).to_string() }), "/aintegra.Bridge/Execute".parse().unwrap(), codec).await.map(|r| r.into_inner()).map_err(|e| e.to_string())
+    };
+    let base = || ClientTlsConfig::new().ca_certificate(Certificate::from_pem(rd("grpc-test.crt"))).domain_name("localhost");
+    let ok = call(base().identity(Identity::from_pem(rd("mtls-client.crt"), rd("mtls-client.key")))).await.unwrap();
+    assert_eq!(ok.error_code, "", "{ok:?}");
+    assert!(call(base()).await.is_err(), "a client without a certificate must be refused");
+}

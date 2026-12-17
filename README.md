@@ -99,5 +99,5 @@ TLS: set `AINTEGRA_GRPC_TLS_CERT` and `AINTEGRA_GRPC_TLS_KEY` (PEM files) on the
 `AINTEGRA_GRPC_TLS_CA` (PEM that signed the server certificate; or `AINTEGRA_GRPC_TLS=true` to use the system trust store) and, for mutual TLS, `AINTEGRA_GRPC_TLS_CERT` / `AINTEGRA_GRPC_TLS_KEY`.
 Without those the bridge is plaintext and logs a warning.
 
-Not done yet: JDBC drivers for other engines, per-request tenant selection inside a single instance, mutual TLS is untested. See
+Not done yet: JDBC drivers for other engines, per-request tenant selection inside a single instance. See
 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the progress log.
