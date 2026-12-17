@@ -57,3 +57,11 @@ code{font:12px ui-monospace,Menlo,monospace;background:#edf0f7;padding:1px 5px;b
 .play input[type=range]{flex:1;accent-color:var(--accent)}.dot.queued{background:#dee2e6}
 .win.wide{width:640px}
 .schemas{margin:6px 0 10px}.schemas summary{cursor:pointer;font-weight:600;font-size:12px;margin-bottom:6px}
+.palette-back{position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:50;display:flex;justify-content:center;padding-top:12vh}
+.palette{width:520px;max-width:92vw;align-self:flex-start;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 16px 48px rgba(0,0,0,.3);overflow:hidden}
+.palette input{width:100%;box-sizing:border-box;border:0;border-bottom:1px solid var(--line);padding:12px 14px;font:inherit;background:transparent;color:inherit;outline:none}
+.palette ul{list-style:none;margin:0;padding:4px;max-height:50vh;overflow:auto}
+.palette li{display:flex;justify-content:space-between;gap:12px;padding:7px 10px;border-radius:6px;cursor:pointer}
+.palette li.on{background:var(--accent-soft,rgba(80,120,255,.14))}
+.palette li em{font-style:normal;opacity:.55;font-size:.85em}
+.palette li.none{opacity:.6;cursor:default}

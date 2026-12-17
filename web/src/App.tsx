@@ -5,6 +5,7 @@ import { Executions } from './pages/Executions'
 import { Catalog } from './pages/Catalog'
 import { Variables } from './pages/Variables'
 import { Deployments } from './pages/Deployments'
+import { CommandPalette } from './CommandPalette'
 
 export type Route = { page: 'workflows' } | { page: 'designer'; id: string } | { page: 'executions'; id?: string } | { page: 'catalog' } | { page: 'variables' } | { page: 'deployments' }
 
@@ -37,6 +38,7 @@ export function App() {
         {route.page === 'variables' && <Variables />}
         {route.page === 'deployments' && <Deployments />}
       </main>
+      <CommandPalette />
     </div>
   )
 }
