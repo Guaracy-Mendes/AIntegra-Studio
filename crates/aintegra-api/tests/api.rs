@@ -222,3 +222,29 @@ async fn metrics_endpoint_exposes_execution_counts() {
     assert!(m.contains(r#"aintegra_executions_total{workflow="Metered \"wf\"",status="succeeded"} 2"#), "{m}");
     assert!(m.contains("aintegra_workflows 1"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rabbit_trigger_starts_one_execution_per_message() {
+    let Ok(amqp) = std::env::var("AINTEGRA_TEST_AMQP_URL") else { eprintln!("skipped: no AINTEGRA_TEST_AMQP_URL"); return };
+    use aintegra_agent_sdk::{Agent, AgentCtx, NullSink};
+    let queue = format!("trig-{}", aintegra_core::new_id("q"));
+    let ctx = |cfg: Value| AgentCtx { task_id: "t".into(), attempt: 1, config: cfg, vars: json!({}), props: json!({}), scope: json!({}), log: std::sync::Arc::new(NullSink), script: std::sync::Arc::new(aintegra_script::QuickJs::default()), tools: None };
+    for n in 1..=3 {
+        aintegra_agents::rabbit::Publish.execute(&ctx(json!({"url": amqp, "routing_key": queue, "declare_queue": true, "message": {"n": n}})), aintegra_core::Envelope::new("e", json!(null))).await.unwrap();
+    }
+    let st = AppState::new();
+    aintegra_api::scheduler::spawn(st.clone());
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"consumer","mode":"async","nodes":[
+        {"id":"t","type":"trigger.rabbit","config":{"url": amqp, "queue": queue, "poll_ms": 100}},{"id":"m","type":"data.map","config":{"mapping":{"got":"${body.n}"}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let ex = jget(&c, &format!("{base}/v1/executions?workflow_id={id}")).await;
+    let mut got: Vec<i64> = ex["items"].as_array().unwrap().iter().map(|e| e["input"]["n"].as_i64().unwrap()).collect();
+    got.sort();
+    assert_eq!(got, vec![1, 2, 3]);
+    assert!(ex["items"].as_array().unwrap().iter().all(|e| e["trigger"] == "rabbitmq"));
+}

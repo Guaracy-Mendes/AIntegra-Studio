@@ -41,8 +41,10 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
             slots.retain(|id, _| active.iter().any(|a| &a.0 == id));
             for (dep_id, wf_id, version, env, doc) in active {
                 let Ok(wf) = serde_json::from_value::<Workflow>(doc.clone()) else { continue };
-                let Some(t) = wf.trigger().filter(|t| t.type_id == "trigger.schedule") else { continue };
-                let Some(p) = plan(&t.config) else { continue };
+                let Some(t) = wf.trigger().filter(|t| matches!(t.type_id.as_str(), "trigger.schedule" | "trigger.rabbit")) else { continue };
+                let rabbit = t.type_id == "trigger.rabbit";
+                // queue consumers poll at `poll_ms` (default 1s); schedules use cron / interval_ms
+                let Some(p) = (if rabbit { Some(Plan::Every(Duration::from_millis(t.config.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(1000).max(100)))) } else { plan(&t.config) }) else { continue };
                 let slot = match slots.get_mut(&dep_id) {
                     Some(s) => s,
                     None => { let Some(n) = next_after(&p, now) else { continue }; slots.entry(dep_id.clone()).or_insert(Slot { next: n, running: None }) }
@@ -50,6 +52,13 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
                 if now < slot.next { continue; }
                 slot.next = next_after(&p, now).unwrap_or(now + chrono::Duration::days(1));
                 if slot.running.as_ref().map(|h| !h.is_finished()).unwrap_or(false) { tracing::warn!("schedule for {wf_id} skipped: previous run still active"); continue; }
+                if rabbit {
+                    let st = state.clone();
+                    let cfg = t.config.clone();
+                    let (wf_id2, doc2, env2) = (wf_id.clone(), doc.clone(), env.clone());
+                    slot.running = Some(tokio::spawn(async move { poll_queue(st, cfg, wf_id2, doc2, version, env2).await }));
+                    continue;
+                }
                 match crate::request(&state, &wf_id, &doc, version, &env, "schedule", json!({"scheduled_at": now}), Default::default(), false) {
                     Ok(req) => { let s = state.engine.start(req); slot.running = Some(tokio::spawn(async move { let _ = s.handle.await; })); }
                     Err(_) => tracing::error!("schedule for {wf_id}: invalid workflow document"),
@@ -57,6 +66,26 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+/// Drain the queue: each message starts one execution (acked on receipt, so delivery is at-most-once).
+async fn poll_queue(state: AppState, cfg: serde_json::Value, wf_id: String, doc: serde_json::Value, version: u32, env: String) {
+    use aintegra_core::expr::{ExprCtx, Interp, Report};
+    let (vars, globals, secrets) = crate::variables_for(&state, &wf_id);
+    let ctx = ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
+    let (mut rep, i) = (Report::default(), Interp::new(&ctx));
+    let (Ok(url), Ok(queue)) = (i.resolve_str(cfg["url"].as_str().unwrap_or(""), &mut rep), i.resolve_str(cfg["queue"].as_str().unwrap_or(""), &mut rep)) else { tracing::error!("trigger.rabbit for {wf_id}: cannot resolve url/queue"); return };
+    let (Some(url), Some(queue)) = (url.as_str().map(String::from), queue.as_str().map(String::from)) else { return };
+    for _ in 0..50 { // bounded per tick so one busy queue cannot starve the scheduler
+        match aintegra_agents::rabbit::fetch_one(&url, &queue).await {
+            Ok(Some(msg)) => match crate::request(&state, &wf_id, &doc, version, &env, "rabbitmq", msg, Default::default(), false) {
+                Ok(req) => { let s = state.engine.start(req); let _ = s.handle.await; }
+                Err(_) => return,
+            },
+            Ok(None) => return,
+            Err(e) => { tracing::warn!("trigger.rabbit for {wf_id}: {}", e.message); return }
+        }
+    }
 }
 
 #[cfg(test)]

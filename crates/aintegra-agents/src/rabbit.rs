@@ -49,6 +49,24 @@ impl Agent for Publish {
     }
 }
 
+/// Fetch (and ack) one message; `None` when the queue is empty. Used by the queue-polling trigger.
+pub async fn fetch_one(url: &str, queue: &str) -> Result<Option<Value>, AgentError> {
+    let redact = |m: String| m.replace(url, "<url>");
+    let con = Connection::connect(url, ConnectionProperties::default()).await.map_err(|e| AgentError::new("AMQP_CONNECT", redact(e.to_string())).retryable())?;
+    let ch = con.create_channel().await.map_err(amqp_err)?;
+    let msg = ch.basic_get(queue.into(), BasicGetOptions { no_ack: false }).await.map_err(amqp_err)?;
+    let out = match msg {
+        None => None,
+        Some(m) => {
+            let text = String::from_utf8_lossy(&m.delivery.data).to_string();
+            m.delivery.ack(BasicAckOptions::default()).await.map_err(amqp_err)?;
+            Some(serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+        }
+    };
+    let _ = con.close(200, "done".into()).await;
+    Ok(out)
+}
+
 pub struct Get;
 #[async_trait]
 impl Agent for Get {

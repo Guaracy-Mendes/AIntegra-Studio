@@ -257,7 +257,7 @@ async fn reveal_var(State(s): State<AppState>, Path(id): Path<String>) -> R {
 }
 
 /// (vars, globals, secrets) visible to a workflow.
-fn variables_for(s: &AppState, wf_id: &str) -> (Value, Value, HashMap<String, String>) {
+pub(crate) fn variables_for(s: &AppState, wf_id: &str) -> (Value, Value, HashMap<String, String>) {
     let g = s.db.inner.read().unwrap();
     let (mut vars, mut globals, mut secrets) = (Map::new(), Map::new(), HashMap::new());
     for v in &g.variables {
