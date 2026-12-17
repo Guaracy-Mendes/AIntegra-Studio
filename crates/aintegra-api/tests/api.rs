@@ -592,3 +592,26 @@ async fn erasing_an_execution_removes_it_and_needs_admin() {
     assert!(jget(&ad, &format!("{base}/v1/audit")).await.to_string().contains("execution.erase"));
     let _ = c;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_executions_are_emailed_when_smtp_is_configured() {
+    let (Ok(smtp), Ok(api)) = (std::env::var("AINTEGRA_TEST_SMTP"), std::env::var("AINTEGRA_TEST_MAILPIT_API")) else { eprintln!("skipped: no AINTEGRA_TEST_SMTP"); return };
+    std::env::set_var("AINTEGRA_ALERT_SMTP", &smtp);
+    std::env::set_var("AINTEGRA_ALERT_EMAIL_TO", "ops@example.org");
+    let st = AppState::new();
+    aintegra_api::alerts::spawn(st.clone(), None);
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let name = format!("MailFragile{}", std::process::id());
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name": name, "mode":"sync",
+        "nodes":[{"id":"t","type":"trigger.manual"},{"id":"h","type":"http.request","config":{"url":"http://127.0.0.1:1/x"}}],"edges":[["t","h"]]})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{}/run", w["summary"]["id"].as_str().unwrap()), json!({"body":{}})).await;
+    let mut n = 0;
+    for _ in 0..60 {
+        let l: Value = c.get(format!("http://{api}/api/v1/search?query=subject:{name}")).send().await.unwrap().json().await.unwrap();
+        n = l["messages_count"].as_i64().unwrap_or(0);
+        if n > 0 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(n, 1);
+}

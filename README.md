@@ -75,6 +75,7 @@ Pages: workflows list, designer (React Flow canvas, agent palette, config window
 executions (live task tree + streamed log, step replay), API catalog (OpenAPI upload, versions, mock data),
 variables (secure values, audited reveal), deployments (version → environment, change summary, Camel bundle).
 
+- Failure alerts can also be emailed: set `AINTEGRA_ALERT_SMTP` (`host[:port]`) and `AINTEGRA_ALERT_EMAIL_TO` (optional `AINTEGRA_ALERT_EMAIL_FROM`, `AINTEGRA_ALERT_SMTP_USER`, `AINTEGRA_ALERT_SMTP_PASSWORD`).
 - `DELETE /v1/executions/{id}` (admin) erases a finished execution, its tasks and events (right to erasure); audited.
 
 ## Status
