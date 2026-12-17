@@ -322,3 +322,7 @@ body.dragwin{user-select:none;cursor:move}
 .iocol{padding:10px;display:flex;flex-direction:column;gap:6px;min-height:0;overflow:auto}
 .iocol h5{margin:2px 0;font-size:12px;color:var(--mute)}
 .iocol textarea{font-family:var(--mono)}
+
+/* logo */
+#top .brand .lm{width:28px;height:28px;border-radius:7px;object-fit:cover;flex:none}
+#top .brand .bt small{font-weight:500;color:var(--accent)}
