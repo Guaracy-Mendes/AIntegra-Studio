@@ -31,7 +31,7 @@ pub struct Sftp;
 impl Agent for Sftp {
     fn descriptor(&self) -> AgentDescriptor {
         AgentDescriptor::new("ftp", "SFTP", "Connectors", "List, read, write, delete and rename files over SFTP").schema(json!({
-            "type":"object","required":["host","username","operation"],"properties":{"host":{"type":"string"},"port":{"type":"integer"},"username":{"type":"string"},
+            "type":"object","required":["host","username","operation"],"properties":{"protocol":{"enum":["sftp","ftp"],"description":"default sftp; ftp is plain, unencrypted FTP"},"host":{"type":"string"},"port":{"type":"integer"},"username":{"type":"string"},
             "password":{"type":"string"},"private_key":{"type":"string","description":"PEM / OpenSSH private key"},"host_key":{"type":"string","description":"SHA256:… fingerprint to pin"},
             "operation":{"enum":["list","read","write","delete","rename","stat"]},"path":{"type":"string"},"to":{"type":"string"},
             "content":{},"encoding":{"enum":["utf8","base64"]}}}))
@@ -45,6 +45,7 @@ impl Agent for Sftp {
     }
     async fn execute(&self, ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
         self.validate(&ctx.config).map_err(|e| AgentError::config(e.join("; ")))?;
+        if ctx.cfg_str("protocol") == Some("ftp") { return ftp(ctx, input).await; }
         let (host, user) = (ctx.require_str("host")?, ctx.require_str("username")?);
         let port = ctx.config.get("port").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(22) as u16;
         let cfg = Arc::new(client::Config { nodelay: true, inactivity_timeout: Some(std::time::Duration::from_secs(60)), ..Default::default() });
@@ -84,6 +85,48 @@ impl Agent for Sftp {
     }
 }
 
+/// Plain FTP (passive mode). Credentials and data travel unencrypted: use SFTP wherever the server offers it.
+async fn ftp(ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
+    use suppaftp::tokio::AsyncFtpStream;
+    let ftp_err = |e: suppaftp::FtpError| match e {
+        suppaftp::FtpError::ConnectionError(_) => net(e), // I/O failures are transient
+        suppaftp::FtpError::UnexpectedResponse(ref r) if r.status == suppaftp::Status::NotLoggedIn => AgentError::new("SFTP_AUTH", "authentication failed"),
+        other => io(other),
+    };
+    let (host, user) = (ctx.require_str("host")?, ctx.require_str("username")?);
+    let port = ctx.config.get("port").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(21);
+    let mut f = tokio::time::timeout(std::time::Duration::from_secs(10), AsyncFtpStream::connect(format!("{host}:{port}"))).await
+        .map_err(|_| AgentError::new("TIMEOUT", "FTP connect timed out").retryable())?.map_err(ftp_err)?;
+    f.login(user, ctx.cfg_str_or("password", "")).await.map_err(ftp_err)?;
+    let path = ctx.require_str("path")?.to_string();
+    let body = match ctx.require_str("operation")? {
+        "list" => Value::Array(f.nlst(Some(&path)).await.map_err(ftp_err)?.into_iter().map(|n| json!({"name": n.rsplit('/').next().unwrap_or(&n)})).collect()),
+        "read" => {
+            let bytes: Vec<u8> = f.retr(&path, |mut st| Box::pin(async move {
+                let mut b = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut st, &mut b).await.map_err(suppaftp::FtpError::ConnectionError)?;
+                Ok((b, st))
+            })).await.map_err(ftp_err)?;
+            match String::from_utf8(bytes.clone()) { Ok(t) if ctx.cfg_str("encoding") != Some("base64") => json!({"path": path, "size": bytes.len(), "content": t, "encoding": "utf8"}),
+                _ => json!({"path": path, "size": bytes.len(), "content": base64::engine::general_purpose::STANDARD.encode(&bytes), "encoding": "base64"}) }
+        }
+        "write" => {
+            let content = ctx.config.get("content").unwrap_or(&input.body);
+            let bytes = match (content, ctx.cfg_str("encoding")) {
+                (Value::String(s), Some("base64")) => base64::engine::general_purpose::STANDARD.decode(s).map_err(|e| AgentError::config(format!("content is not valid base64: {e}")))?,
+                (Value::String(s), _) => s.clone().into_bytes(), (o, _) => serde_json::to_vec(o).unwrap_or_default() };
+            let n = bytes.len();
+            f.put_file(&path, &mut std::io::Cursor::new(bytes)).await.map_err(ftp_err)?;
+            json!({"path": path, "written": n})
+        }
+        "delete" => { f.rm(&path).await.map_err(ftp_err)?; json!({"deleted": path}) }
+        "rename" => { f.rename(&path, &ctx.require_str("to")?.to_string()).await.map_err(ftp_err)?; json!({"renamed": path, "to": ctx.require_str("to")?}) }
+        _ => json!({"path": path, "size": f.size(&path).await.map_err(ftp_err)?}),
+    };
+    let _ = f.quit().await;
+    Ok(input.with_body(body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +151,24 @@ mod tests {
         assert_eq!(run(json!({"operation":"read","path":"upload/b.txt"})).await.unwrap_err().code, "SFTP_ERROR");
         assert_eq!(run(json!({"operation":"list","path":"upload","password":"wrong"})).await.unwrap_err().code, "SFTP_AUTH");
         assert_eq!(run(json!({"operation":"list","path":"upload","host_key":"SHA256:nope"})).await.unwrap_err().retryable, true); // a pinned key that does not match refuses the connection
+    }
+
+    #[tokio::test]
+    async fn plain_ftp_against_real_server() {
+        let Ok(hp) = std::env::var("AINTEGRA_TEST_FTP") else { eprintln!("skipped: no AINTEGRA_TEST_FTP"); return };
+        let (host, port) = hp.split_once(':').unwrap();
+        let run = |cfg: Value| { let mut c = json!({"protocol": "ftp", "host": host, "port": port, "username": "demo", "password": "demopass", "path": "a.txt"}); for (k, v) in cfg.as_object().unwrap() { c[k] = v.clone(); } let c = ctx(c); async move { Sftp.execute(&c, Envelope::new("e", json!(null))).await } };
+        let _ = run(json!({"operation":"delete"})).await;
+        let _ = run(json!({"operation":"delete","path":"b.txt"})).await;
+        assert_eq!(run(json!({"operation":"write","content":"hello ftp"})).await.unwrap().body["written"], 9);
+        assert_eq!(run(json!({"operation":"read"})).await.unwrap().body["content"], "hello ftp");
+        assert_eq!(run(json!({"operation":"stat"})).await.unwrap().body["size"], 9);
+        run(json!({"operation":"rename","to":"b.txt"})).await.unwrap();
+        let l = run(json!({"operation":"list","path":"."})).await.unwrap().body;
+        assert!(l.as_array().unwrap().iter().any(|f| f["name"] == "b.txt"), "{l}");
+        run(json!({"operation":"delete","path":"b.txt"})).await.unwrap();
+        assert_eq!(run(json!({"operation":"read"})).await.unwrap_err().code, "SFTP_ERROR");
+        assert_eq!(run(json!({"operation":"list","path":".","password":"wrong"})).await.unwrap_err().code, "SFTP_AUTH");
     }
 
     #[tokio::test]
