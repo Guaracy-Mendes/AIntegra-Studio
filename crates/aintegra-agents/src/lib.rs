@@ -7,6 +7,7 @@ pub mod flow;
 pub mod mongo;
 pub mod format;
 pub mod http;
+pub mod kafka;
 pub mod planned;
 pub mod preset;
 pub mod rag;
@@ -30,6 +31,7 @@ pub fn default_registry() -> Registry {
     preset::register(&mut r);
     aws::register(&mut r);
     mongo::register(&mut r);
+    kafka::register(&mut r);
     rag::register(&mut r);
     planned::declare_all(&mut r);
     r

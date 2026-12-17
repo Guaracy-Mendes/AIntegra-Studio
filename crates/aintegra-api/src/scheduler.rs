@@ -41,10 +41,10 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
             slots.retain(|id, _| active.iter().any(|a| &a.0 == id));
             for (dep_id, wf_id, version, env, doc) in active {
                 let Ok(wf) = serde_json::from_value::<Workflow>(doc.clone()) else { continue };
-                let Some(t) = wf.trigger().filter(|t| matches!(t.type_id.as_str(), "trigger.schedule" | "trigger.rabbit" | "trigger.file")) else { continue };
-                let (rabbit, file) = (t.type_id == "trigger.rabbit", t.type_id == "trigger.file");
+                let Some(t) = wf.trigger().filter(|t| matches!(t.type_id.as_str(), "trigger.schedule" | "trigger.rabbit" | "trigger.file" | "trigger.kafka")) else { continue };
+                let (rabbit, file, kafka) = (t.type_id == "trigger.rabbit", t.type_id == "trigger.file", t.type_id == "trigger.kafka");
                 // queue consumers poll at `poll_ms` (default 1s); schedules use cron / interval_ms
-                let Some(p) = (if rabbit || file { Some(Plan::Every(Duration::from_millis(t.config.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(1000).max(100)))) } else { plan(&t.config) }) else { continue };
+                let Some(p) = (if rabbit || file || kafka { Some(Plan::Every(Duration::from_millis(t.config.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(1000).max(100)))) } else { plan(&t.config) }) else { continue };
                 let slot = match slots.get_mut(&dep_id) {
                     Some(s) => s,
                     None => { let Some(n) = next_after(&p, now) else { continue }; slots.entry(dep_id.clone()).or_insert(Slot { next: n, running: None }) }
@@ -52,6 +52,12 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
                 if now < slot.next { continue; }
                 slot.next = next_after(&p, now).unwrap_or(now + chrono::Duration::days(1));
                 if slot.running.as_ref().map(|h| !h.is_finished()).unwrap_or(false) { tracing::warn!("schedule for {wf_id} skipped: previous run still active"); continue; }
+                if kafka {
+                    let (st, cfg) = (state.clone(), t.config.clone());
+                    let (wf_id2, doc2, env2, dep2) = (wf_id.clone(), doc.clone(), env.clone(), dep_id.clone());
+                    slot.running = Some(tokio::spawn(async move { poll_kafka(st, cfg, wf_id2, doc2, version, env2, dep2).await }));
+                    continue;
+                }
                 if file {
                     let (st, cfg) = (state.clone(), t.config.clone());
                     let (wf_id2, doc2, env2) = (wf_id.clone(), doc.clone(), env.clone());
@@ -91,6 +97,29 @@ async fn poll_queue(state: AppState, cfg: serde_json::Value, wf_id: String, doc:
             Ok(None) => return,
             Err(e) => { tracing::warn!("trigger.rabbit for {wf_id}: {}", e.message); return }
         }
+    }
+}
+
+static KAFKA_OFFSETS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, i64>>> = std::sync::OnceLock::new();
+
+/// One execution per record. Offsets are kept per deployment in memory: a new deployment starts at the end of the
+/// log (or at the beginning with `from: earliest`), and a restart resumes the same way, so delivery is at-most-once.
+async fn poll_kafka(state: AppState, cfg: serde_json::Value, wf_id: String, doc: serde_json::Value, version: u32, env: String, dep_id: String) {
+    let (Some(brokers), Some(topic)) = (cfg["brokers"].as_str(), cfg["topic"].as_str()) else { tracing::error!("trigger.kafka for {wf_id}: `brokers` and `topic` are required"); return };
+    let partition = cfg["partition"].as_i64().unwrap_or(0) as i32;
+    let offsets = KAFKA_OFFSETS.get_or_init(Default::default);
+    let known = offsets.lock().unwrap().get(&dep_id).copied();
+    let start = known.or(if cfg["from"].as_str() == Some("earliest") { Some(0) } else { None });
+    match aintegra_agents::kafka::poll(brokers, topic, partition, start, 50).await {
+        Ok((records, next)) => {
+            offsets.lock().unwrap().insert(dep_id, next);
+            for r in records {
+                if let Ok(req) = crate::request(&state, &wf_id, &doc, version, &env, "kafka", r["value"].clone(), Default::default(), false) {
+                    let s = state.engine.start(req); let _ = s.handle.await;
+                }
+            }
+        }
+        Err(e) => tracing::warn!("trigger.kafka for {wf_id}: {}", e.message),
     }
 }
 

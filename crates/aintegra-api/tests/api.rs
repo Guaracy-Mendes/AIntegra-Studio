@@ -368,3 +368,26 @@ async fn bridge_executes_a_single_agent_with_resolved_secrets() {
     let (st, e) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/data.map/execute"), json!({"config":{}})).await;
     assert_eq!(st, 422, "{e}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kafka_trigger_runs_once_per_record() {
+    let Ok(brokers) = std::env::var("AINTEGRA_TEST_KAFKA") else { eprintln!("skipped: no AINTEGRA_TEST_KAFKA"); return };
+    use aintegra_agent_sdk::{Agent, AgentCtx, NullSink};
+    let topic = format!("trig-{}", aintegra_core::new_id("k"));
+    let ctx = |cfg: Value| AgentCtx { task_id: "t".into(), attempt: 1, config: cfg, vars: json!({}), props: json!({}), scope: json!({}), log: std::sync::Arc::new(NullSink), script: std::sync::Arc::new(aintegra_script::QuickJs::default()), tools: None };
+    aintegra_agents::kafka::Produce.execute(&ctx(json!({"brokers": brokers, "topic": topic, "value": {"n": 0}})), aintegra_core::Envelope::new("e", json!(null))).await.unwrap(); // before deploy: skipped (starts at the end)
+    let st = AppState::new();
+    aintegra_api::scheduler::spawn(st.clone());
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"kc","mode":"async","nodes":[
+        {"id":"t","type":"trigger.kafka","config":{"brokers": brokers, "topic": topic, "poll_ms": 200}},{"id":"m","type":"data.map","config":{"mapping":{"got":"${body.n}"}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await; // first poll records the end offset
+    for n in 1..=3 { aintegra_agents::kafka::Produce.execute(&ctx(json!({"brokers": brokers, "topic": topic, "value": {"n": n}})), aintegra_core::Envelope::new("e", json!(null))).await.unwrap(); }
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let ex = jget(&c, &format!("{base}/v1/executions?workflow_id={id}")).await;
+    assert_eq!(ex["items"].as_array().unwrap().len(), 3, "{ex}");
+}
