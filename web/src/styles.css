@@ -68,3 +68,4 @@ code{font:12px ui-monospace,Menlo,monospace;background:#edf0f7;padding:1px 5px;b
 .tabs{display:flex;gap:4px;margin:8px 0 12px}
 .tabs button{padding:6px 14px;border:1px solid var(--line);background:transparent;color:inherit;border-radius:6px;cursor:pointer}
 .tabs button.on{background:var(--accent-soft,rgba(80,120,255,.14));border-color:currentColor}
+label.btn{display:inline-flex;align-items:center;padding:6px 12px;border:1px solid var(--line);border-radius:6px;cursor:pointer}
