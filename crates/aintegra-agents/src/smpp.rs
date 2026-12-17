@@ -22,6 +22,7 @@ fn pdu(cmd: u32, seq: u32, body: &[u8]) -> Vec<u8> {
     p.extend_from_slice(&cmd.to_be_bytes()); p.extend_from_slice(&0u32.to_be_bytes()); p.extend_from_slice(&seq.to_be_bytes());
     p.extend_from_slice(body); p
 }
+#[cfg(test)]
 async fn read_pdu(s: &mut TcpStream) -> Result<(u32, u32, Vec<u8>), AgentError> {
     let mut h = [0u8; 16];
     s.read_exact(&mut h).await.map_err(net)?;
