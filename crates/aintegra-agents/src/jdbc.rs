@@ -18,7 +18,7 @@ pub fn translate(jdbc: &str) -> Result<(&'static str, String), AgentError> {
     let (kind, scheme, tail) = if let Some(t) = rest.strip_prefix("postgresql://") { ("postgres", "postgres", t) }
         else if let Some(t) = rest.strip_prefix("mysql://") { ("mysql", "mysql", t) }
         else if let Some(t) = rest.strip_prefix("mariadb://") { ("mysql", "mysql", t) }
-        else { return Err(AgentError::config(format!("unsupported JDBC engine in `{}`: this runtime supports postgresql, mysql, mariadb and sqlite; other engines need a JDBC driver in the Camel runtime", rest.split(':').next().unwrap_or("")))) };
+        else { return Err(AgentError::config(format!("unsupported JDBC engine in `{}`: this server runs postgresql, mysql, mariadb and sqlite; other engines run in the Camel runtime, which bundles Oracle and SQL Server drivers and loads more from AINTEGRA_JDBC_DRIVERS", rest.split(':').next().unwrap_or("")))) };
     let (hostdb, query) = tail.split_once('?').unwrap_or((tail, ""));
     let (mut user, mut pass, mut keep) = (None, None, vec![]);
     for kv in query.split('&').filter(|x| !x.is_empty()) {
@@ -63,7 +63,7 @@ impl Agent for Jdbc {
     }
     fn validate(&self, c: &Value) -> Result<(), Vec<String>> {
         let mut e = vec![];
-        match c.get("url").and_then(|v| v.as_str()) { None | Some("") => e.push("`url` is required".to_string()), Some(u) => if let Err(x) = translate(u) { e.push(x.message) } }
+        match c.get("url").and_then(|v| v.as_str()) { None | Some("") => e.push("`url` is required".to_string()), Some(u) => if !u.contains("${") && !u.starts_with("jdbc:") { e.push("`url` must start with `jdbc:`".into()) } } // other engines run in the Camel runtime
         if c.get("query").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() { e.push("`query` is required".to_string()); }
         if e.is_empty() { Ok(()) } else { Err(e) }
     }
@@ -119,6 +119,13 @@ mod tests {
         assert_eq!(translate("jdbc:sqlite::memory:").unwrap().0, "sqlite");
         assert!(translate("jdbc:oracle:thin:@h:1521:x").unwrap_err().message.contains("oracle"));
         assert!(translate("postgres://x").is_err());
+    }
+
+    #[test]
+    fn validation_accepts_engines_that_run_in_the_camel_runtime() {
+        assert!(Jdbc.validate(&json!({"url": "jdbc:oracle:thin:@h:1521/x", "query": "select 1 from dual"})).is_ok());
+        assert!(Jdbc.validate(&json!({"url": "${secret.dburl}", "query": "select 1"})).is_ok());
+        assert!(Jdbc.validate(&json!({"url": "postgres://x", "query": "select 1"})).is_err());
     }
 
     #[tokio::test]

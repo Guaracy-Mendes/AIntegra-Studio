@@ -175,10 +175,13 @@ pub(crate) async fn run_agent(s: &AppState, type_id: &str, req: &Value) -> Resul
     let ctx = ExprCtx { vars: vars.clone(), globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), body: env.body.clone(), headers: Value::Object(env.headers.clone()), props: Value::Object(env.properties.clone()), ..Default::default() };
     let raw = agent.descriptor().raw_config_keys;
     let (interp, mut rep) = (Interp::new(&ctx), Report::default());
+    let resolve_only = type_id == "db.jdbc" && req["resolve_only"].as_bool().unwrap_or(false);
     let cfg = match &req["config"] {
         Value::Object(m) => Value::Object(m.iter().map(|(k, v)| Ok((k.clone(), if raw.contains(k) { v.clone() } else { interp.resolve_value(v, &mut rep)? }))).collect::<Result<_, aintegra_core::expr::ExprError>>().map_err(|e| ApiError::bad(e.to_string()))?),
         _ => json!({}),
     };
+    // The Camel runtime runs JDBC engines the server has no driver for (Oracle, SQL Server, …) itself; it only needs the resolved settings.
+    if resolve_only { return Ok(json!({"config": cfg})); }
     let actx = aintegra_agent_sdk::AgentCtx { task_id: format!("bridge:{type_id}"), attempt: 1, config: cfg, vars, props: Value::Object(env.properties.clone()), scope: json!({}),
         log: std::sync::Arc::new(aintegra_agent_sdk::NullSink), script: s.engine.script.clone(), tools: None };
     let mut masker = aintegra_core::mask::Masker::new();

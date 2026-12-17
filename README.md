@@ -85,7 +85,7 @@ API catalog, versioned publish and deploy, the Camel JVM runtime with an agent b
 traces, the web designer with live executions and replay, and a Docker image. Connectors that talk to real servers are tested against
 real servers (Postgres, MySQL, MongoDB, Redis, RabbitMQ, Kafka, ActiveMQ, LDAP, SFTP, FTP); SMPP uses a stub SMSC.
 
-`db.jdbc` takes a JDBC URL for PostgreSQL, MySQL/MariaDB or SQLite (Oracle, SQL Server and other engines need a JDBC driver and are rejected).
+`db.jdbc` takes a JDBC URL. The server runs PostgreSQL, MySQL/MariaDB and SQLite itself. Other engines (Oracle and SQL Server drivers are bundled) run in the Camel runtime: it asks the server to resolve the task settings (so `${secret.x}` works), then executes the statement with JDBC. Put further driver jars (DB2, Informix, …) in a directory and set `AINTEGRA_JDBC_DRIVERS` on the runtime. One connection is opened per call; nothing is pooled yet. Such engines cannot be run from the Studio's own run window, only from a deployed route.
 
 GitOps: `GET /v1/gitops/export` and `POST /v1/gitops/import` move workflow drafts and non-secure variables as one JSON snapshot; `scripts/gitops.sh export|import <dir>` keeps them as files in a git directory.
 
@@ -104,5 +104,5 @@ credentials (`AINTEGRA_API_TOKEN_ACME`, `AINTEGRA_TOKENS_ACME`; a JWT works only
 with `/t/acme/v1/…` (also for webhooks: `/t/acme/<hook path>`) or the `X-Aintegra-Tenant` header. A non-default tenant without credentials refuses every management call. Reads and writes always filter by tenant,
 and row-level security backs that up for non-superuser roles. The web UI, metrics, gRPC bridge and OTLP export serve the default tenant only.
 
-Not done yet: JDBC drivers for other engines. See
+Not done yet: JDBC connection pooling in the Camel runtime; the SQL Server and Oracle paths are untested against real servers (an H2 stand-in exercises the code). See
 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the progress log.
