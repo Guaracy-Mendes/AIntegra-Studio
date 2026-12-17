@@ -282,6 +282,7 @@ function RunWindow({ id, dirty, save, onClose }: { id: string; dirty: boolean; s
   const { pos, start } = useDrag({ x: Math.max(260, innerWidth - 460), y: 120 })
   const [body, setBody] = useState('{\n  \n}')
   const [mocks, setMocks] = useState(false)
+  const [env, setEnv] = useState('dev')
   const [res, setRes] = useState<Json>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
@@ -289,7 +290,7 @@ function RunWindow({ id, dirty, save, onClose }: { id: string; dirty: boolean; s
     setErr(''); setRes(null)
     let b: Json; try { b = JSON.parse(body || 'null') } catch (e: any) { return setErr('Input is not valid JSON: ' + e.message) }
     setBusy(true)
-    try { if (dirty && !(await save())) return; setRes(await api.post(`/v1/workflows/${id}/run`, { body: b, mocks, wait: true })) } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
+    try { if (dirty && !(await save())) return; setRes(await api.post(`/v1/workflows/${id}/run`, { body: b, mocks, env, wait: true })) } catch (e: any) { setErr(e.message) } finally { setBusy(false) }
   }
   return (
     <div className="win" style={{ left: pos.x, top: pos.y }}>
@@ -297,6 +298,7 @@ function RunWindow({ id, dirty, save, onClose }: { id: string; dirty: boolean; s
       <div className="wb">
         <label className="fld">Input body (JSON)<textarea rows={6} spellCheck={false} value={body} onChange={e => setBody(e.target.value)} /></label>
         <label className="chk"><input type="checkbox" checked={mocks} onChange={e => setMocks(e.target.checked)} /> Use mock data</label>
+        <label className="fld">Environment<select value={env} onChange={e => setEnv(e.target.value)}><option>dev</option><option>test</option><option>prod</option></select></label>
         <div className="row"><button className="primary" disabled={busy} onClick={run}>{busy ? 'Running…' : 'Run now'}</button></div>
         {err && <p className="error">{err}</p>}
         {res && <div><p><span className={'badge ' + res.status}>{res.status}</span> <a href={`#/executions/${res.execution_id}`}>Open execution</a></p>

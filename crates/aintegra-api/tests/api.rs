@@ -560,3 +560,15 @@ async fn webhooks_get_429_when_too_many_executions_are_running() {
     assert_eq!(c.post(format!("{base}/hooks/slow")).body("{}").send().await.unwrap().status().as_u16(), 200); // capacity is free again
     assert!(c.get(format!("{base}/metrics")).send().await.unwrap().text().await.unwrap().contains("aintegra_running_executions 0"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_runs_can_pick_the_environment() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    for (scope, v) in [("global", "g"), ("env:test", "t")] { jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"id":"","name":"x","scope":scope,"secure":false,"value":v})).await; }
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"pick","mode":"sync","nodes":[{"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"mapping":{"x":"${global.x}"}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    let run = |env: Option<&str>| { let (c, u) = (c.clone(), format!("{base}/v1/workflows/{id}/run")); let b = match env { Some(e) => json!({"body":{},"env":e}), None => json!({"body":{}}) }; async move { jsend(&c, reqwest::Method::POST, &u, b).await.1 } };
+    assert_eq!(run(None).await["output"]["x"], "g");
+    assert_eq!(run(Some("test")).await["output"]["x"], "t");
+}

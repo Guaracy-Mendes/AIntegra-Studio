@@ -358,6 +358,8 @@ struct RunReq {
     #[serde(default)] version: Option<u32>,
     #[serde(default)] headers: Map<String, Value>,
     #[serde(default)] wait: Option<bool>,
+    /// Environment whose variables apply (`dev` by default).
+    #[serde(default)] env: Option<String>,
 }
 
 fn load_doc(s: &AppState, id: &str, version: Option<u32>) -> Result<(Value, u32), ApiError> {
@@ -386,7 +388,7 @@ async fn run_workflow(State(s): State<AppState>, Path(id): Path<String>, body: O
     let issues = wf.validate(&s.engine.registry);
     if issues.iter().any(|i| i.level == "error") { return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_FAILED", serde_json::to_string(&issues).unwrap_or_default())); }
     let wait = q.wait.unwrap_or(wf.mode == aintegra_engine::Mode::Sync);
-    let req = request(&s, &id, &doc, ver, "dev", "manual", q.body, q.headers, q.mocks)?;
+    let req = request(&s, &id, &doc, ver, q.env.as_deref().filter(|e| !e.is_empty()).unwrap_or("dev"), "manual", q.body, q.headers, q.mocks)?;
     let started = s.engine.start(req);
     if !wait { return Ok((StatusCode::ACCEPTED, Json(json!({"execution_id": started.execution_id, "status": "running"})))); }
     let o = started.handle.await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ENGINE", e.to_string()))?;
