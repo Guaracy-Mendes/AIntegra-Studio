@@ -15,6 +15,20 @@ export function Variables() {
     if (!f.secure) { try { value = JSON.parse(f.value) } catch { /* plain string */ } }
     try { await api.post('/v1/variables', { id: '', name: f.name, scope: f.scope, secure: f.secure, value }); setF({ ...f, name: '', value: '' }); load() } catch (e: any) { setErr(e.message) }
   }
+  const exportVars = async () => {
+    const r = await api.get('/v1/variables-export')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(r, null, 2)], { type: 'application/json' })); a.download = 'variables.json'; a.click(); URL.revokeObjectURL(a.href)
+  }
+  const importVars = async (file?: File) => {
+    if (!file) return
+    setErr('')
+    try {
+      const r = await api.post('/v1/variables-import', JSON.parse(await file.text()))
+      setErr(`Imported: ${r.created} new, ${r.updated} updated` + (r.skipped.length ? `, ${r.skipped.length} skipped (${r.skipped.map((x: any) => x.name ?? 'entry').join(', ')}: enter secure values by hand).` : '.'))
+      load()
+    } catch (e: any) { setErr('Import failed: ' + e.message) }
+  }
   const scopeName = (s: string) => s === 'global' ? 'Global' : wfs.find(w => w.id === s)?.name ?? s
   return (
     <section className="page">
@@ -26,6 +40,8 @@ export function Variables() {
         <input placeholder={f.secure ? 'secret value' : 'value (text or JSON)'} type={f.secure ? 'password' : 'text'} value={f.value} onChange={e => setF({ ...f, value: e.target.value })} />
         <label className="chk"><input type="checkbox" checked={f.secure} onChange={e => setF({ ...f, secure: e.target.checked })} /> Secure</label>
         <button className="primary" onClick={add} disabled={!f.name.trim()}>Add variable</button>
+        <button onClick={exportVars}>Export</button>
+        <label className="btn">Import…<input type="file" accept=".json,application/json" hidden onChange={e => { importVars(e.target.files?.[0]); e.target.value = '' }} /></label>
       </div>
       {err && <p className="error">{err}</p>}
       {items.length === 0 ? <p className="empty">No variables yet.</p> : (

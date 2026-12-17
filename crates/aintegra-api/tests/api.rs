@@ -478,3 +478,20 @@ async fn webhook_jwt_auth_requires_a_valid_token_and_exposes_the_user() {
     assert_eq!(st, 200, "{body}");
     assert!(body.contains("maria"), "{body}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn variables_export_omits_secrets_and_import_upserts() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"id":"","name":"url","scope":"global","secure":false,"value":"https://a"})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"id":"","name":"key","scope":"global","secure":true,"value":"hunter2"})).await;
+    let ex = jget(&c, &format!("{base}/v1/variables-export")).await;
+    assert!(!ex.to_string().contains("hunter2"), "{ex}");
+    let other = serve(app(AppState::new())).await;
+    let (st, r) = jsend(&c, reqwest::Method::POST, &format!("{other}/v1/variables-import"), ex.clone()).await;
+    assert_eq!((st, r["created"].clone(), r["skipped"].as_array().unwrap().len()), (200, json!(1), 1), "{r}");
+    let (_, r2) = jsend(&c, reqwest::Method::POST, &format!("{other}/v1/variables-import"), json!({"variables":[{"name":"url","value":"https://b"}]})).await;
+    assert_eq!((r2["created"].clone(), r2["updated"].clone()), (json!(0), json!(1)));
+    let list = jget(&c, &format!("{other}/v1/variables")).await;
+    assert_eq!(list["items"][0]["value"], "https://b");
+}

@@ -61,6 +61,7 @@ Set `AINTEGRA_API_TOKEN` (admin) to require `Authorization: Bearer <token>` on `
 ## Camel runtime
 
 `camel-runtime/` is a small Apache Camel 4 (JVM) runtime for deployments. Build it with `mvn -f camel-runtime/pom.xml package`, then run `java -jar camel-runtime/target/aintegra-camel-runtime-0.1.0.jar <bundle dir>`, where the directory holds a deployment bundle (`GET /v1/deployments/{id}/bundle`: the YAML routes plus `manifest.json`). Webhook triggers become Camel `platform-http` endpoints (port `PORT`, default 8081), control flow becomes Camel EIPs (choice, split, doTry, multicast), and every `aintegra:<agent>` step calls back to the server (`AINTEGRA_URL`, `AINTEGRA_API_TOKEN`) through `POST /v1/agents/{type}/execute`. That bridge resolves `${secret.x}` references on the server, so secrets never reach the Camel process. Task retries (with exponential backoff on transient errors) are applied; per-task timeouts and `mapToProperties` (`$.body.path` form) are applied too. `scripts/camel-prepare-bundle.sh` creates a sample bundle.
+- **Variables:** export and import them as JSON from the Variables page. Secure values are never exported; enter them again after import.
 - **Failure alerts:** set `AINTEGRA_ALERT_WEBHOOK`, or a workflow property `alert_webhook`, and every failed execution is POSTed there as JSON with a `text` field (Slack and Teams incoming webhooks accept it).
 
 ## Web UI

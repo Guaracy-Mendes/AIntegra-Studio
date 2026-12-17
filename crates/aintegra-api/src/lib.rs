@@ -92,6 +92,8 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/variables", get(list_vars).post(create_var))
         .route("/v1/variables/{id}", axum::routing::put(update_var).delete(delete_var))
         .route("/v1/variables/{id}/reveal", post(reveal_var))
+        .route("/v1/variables-export", get(export_vars))
+        .route("/v1/variables-import", post(import_vars))
         .route("/v1/audit", get(|State(s): State<AppState>| async move { Json(json!({"items": s.db.inner.read().unwrap().audit.iter().rev().take(200).collect::<Vec<_>>()})) }))
         .route("/v1/executions", get(list_execs))
         .route("/v1/executions/stream", get(exec_stream))
@@ -285,6 +287,33 @@ async fn delete_var(State(s): State<AppState>, Path(id): Path<String>) -> R<Stat
     if let Some(m) = &g.meta { m.variable_deleted(&id); }
     g.audit("variable.delete", &id);
     Ok(StatusCode::NO_CONTENT)
+}
+/// Secure values never leave through export: they are listed without a value and must be re-entered after import.
+async fn export_vars(State(s): State<AppState>) -> Json<Value> {
+    let g = s.db.inner.read().unwrap();
+    Json(json!({"variables": g.variables.iter().map(|v| json!({"name": v.name, "scope": v.scope, "secure": v.secure, "description": v.description, "value": if v.secure { Value::Null } else { v.value.clone() }})).collect::<Vec<_>>()}))
+}
+/// Upserts by name and scope. Secure entries without a value are skipped (reported), never created empty.
+async fn import_vars(State(s): State<AppState>, Json(doc): Json<Value>) -> R {
+    let list = doc["variables"].as_array().ok_or_else(|| ApiError::bad("expected {\"variables\": [...]}"))?;
+    let (mut created, mut updated, mut skipped) = (0, 0, vec![]);
+    let mut g = s.db.inner.write().unwrap();
+    for e in list {
+        let (Some(name), scope) = (e["name"].as_str().filter(|n| !n.trim().is_empty()), e["scope"].as_str().unwrap_or("global")) else { skipped.push(json!({"entry": e, "reason": "missing name"})); continue };
+        let secure = e["secure"].as_bool().unwrap_or(false);
+        if secure && e["value"].is_null() { if !g.variables.iter().any(|v| v.name == name && v.scope == scope) { skipped.push(json!({"name": name, "reason": "secure value must be entered by hand"})); } continue; }
+        let now = Utc::now();
+        if let Some(v) = g.variables.iter_mut().find(|v| v.name == name && v.scope == scope) {
+            v.value = e["value"].clone(); v.secure = secure; if let Some(d) = e["description"].as_str() { v.description = d.into(); } v.updated_at = Some(now);
+            let vv = v.clone(); if let Some(m) = &g.meta { m.variable(&vv); } updated += 1;
+        } else {
+            let v = Variable { id: aintegra_core::new_id("var"), name: name.into(), scope: scope.into(), secure, description: e["description"].as_str().unwrap_or("").into(), value: e["value"].clone(), updated_at: Some(now) };
+            if let Some(m) = &g.meta { m.variable(&v); }
+            g.variables.push(v); created += 1;
+        }
+    }
+    g.audit("variable.import", &format!("{created} created, {updated} updated"));
+    Ok(Json(json!({"created": created, "updated": updated, "skipped": skipped})))
 }
 async fn reveal_var(State(s): State<AppState>, Path(id): Path<String>) -> R {
     let mut g = s.db.inner.write().unwrap();
