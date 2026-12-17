@@ -99,6 +99,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/executions/{id}/events", get(exec_events))
         .route("/v1/executions/{id}/stream", get(exec_events_stream))
         .route("/v1/executions/{id}/cancel", post(cancel_exec))
+        .route("/v1/executions/{id}/rerun", post(rerun_exec))
         .route("/hooks/{*path}", axum::routing::any(ingress))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
@@ -439,6 +440,15 @@ async fn exec_events(State(s): State<AppState>, Path(id): Path<String>, Query(q)
     let after = q.after.unwrap_or(0);
     Ok(Json(json!({"items": s.engine.hub.events(&id).into_iter().filter(|e| e.seq > after && q.task.as_ref().map(|t| e.task_run_id.as_ref() == Some(t) || e.task_id.as_ref() == Some(t)).unwrap_or(true)).collect::<Vec<_>>()})))
 }
+/// Starts a new execution of the same workflow version with the same input (and mock setting).
+async fn rerun_exec(State(s): State<AppState>, Path(id): Path<String>) -> R<(StatusCode, Json<Value>)> {
+    let e = s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?;
+    let (doc, ver) = load_doc(&s, &e.workflow_id, if e.version > 0 { Some(e.version) } else { None })?;
+    let req = request(&s, &e.workflow_id, &doc, ver, &e.env, &format!("rerun:{}", e.trigger), e.input.clone(), Default::default(), e.uses_mocks)?;
+    let started = s.engine.start(req);
+    Ok((StatusCode::ACCEPTED, Json(json!({"execution_id": started.execution_id, "rerun_of": id, "status": "running"}))))
+}
+
 async fn cancel_exec(State(s): State<AppState>, Path(id): Path<String>) -> R {
     s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?;
     Ok(Json(json!({"cancelled": s.engine.cancel(&id)})))

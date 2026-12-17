@@ -1,3 +1,4 @@
+import { go } from '../App'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, sse, type ExecEvent, type ExecSummary, type TaskRun } from '../api'
 
@@ -69,12 +70,13 @@ function Detail({ id }: { id: string }) {
   const visible = at == null ? events : events.filter(e => new Date(e.ts).getTime() - t0 <= at)
   const shown = sel ? visible.filter(e => e.task_run_id === sel) : visible
   const cancel = () => api.post(`/v1/executions/${id}/cancel`)
+  const rerun = async () => { const r = await api.post(`/v1/executions/${id}/rerun`); go('executions/' + r.execution_id) }
 
   if (!ex) return <p className="muted">Loading…</p>
   return (
     <div>
       <div className="row"><h2>{ex.workflow_name}</h2><span className={'badge ' + ex.status}>{ex.status}</span><span className="muted">v{ex.version} · {ex.env} · {ex.trigger}</span>
-        <span className="grow" />{ex.status === 'running' && <button className="danger" onClick={cancel}>Cancel</button>}</div>
+        <span className="grow" />{ex.status === 'running' ? <button className="danger" onClick={cancel}>Cancel</button> : <button onClick={rerun}>Run again with the same input</button>}</div>
       {ex.error && <p className="error">{ex.error.code}: {ex.error.message}</p>}
       <div className="row play">
         <button onClick={() => { if (at == null || at >= total) setAt(0); setPlaying(p => !p) }}>{playing ? 'Pause' : 'Replay'}</button>

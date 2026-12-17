@@ -412,3 +412,21 @@ async fn jwt_rs256_tokens_verify_against_a_jwks_endpoint() {
     assert_eq!(status(sign("k1", json!({"sub":"u1","exp":now-600}))).await, 401); // expired
     assert_eq!(status(sign("unknown", json!({"sub":"u1","exp":now+600}))).await, 401); // key id the IdP does not publish
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rerun_repeats_an_execution_with_its_input() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"R","mode":"sync","nodes":[{"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"mapping":{"x":"${body.n}"}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    let (_, r1) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"body":{"n":7}})).await;
+    let first = r1["execution_id"].as_str().unwrap();
+    let (st, r2) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/executions/{first}/rerun"), json!({})).await;
+    assert_eq!((st, r2["rerun_of"].as_str()), (202, Some(first)), "{r2}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ex = jget(&c, &format!("{base}/v1/executions?workflow_id={id}")).await;
+    assert_eq!(ex["items"].as_array().unwrap().len(), 2);
+    let second = jget(&c, &format!("{base}/v1/executions/{}", r2["execution_id"].as_str().unwrap())).await;
+    assert_eq!(second["input"], json!({"n": 7}), "{second}");
+    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/executions/nope/rerun"), json!({})).await.0, 404);
+}
