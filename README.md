@@ -78,5 +78,5 @@ API catalog, versioned publish and deploy, the Camel JVM runtime with an agent b
 traces, the web designer with live executions and replay, and a Docker image. Connectors that talk to real servers are tested against
 real servers (Postgres, MySQL, MongoDB, Redis, RabbitMQ, Kafka, ActiveMQ, LDAP, SFTP, FTP); SMPP uses a stub SMSC.
 
-Not done yet: Kafka TLS/SASL, FTPS, gRPC over TLS, generic JDBC, Reactive Streams, multi-tenant RLS. See
+Not done yet: Kafka TLS/SASL, FTPS, generic JDBC, Reactive Streams, multi-tenant RLS. See
 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the progress log.

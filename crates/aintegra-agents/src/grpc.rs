@@ -1,6 +1,6 @@
 //! `grpc`: call a unary gRPC method with JSON in and JSON out. The message schema comes from server reflection
 //! (the server must expose `grpc.reflection.v1`) or from a base64 `descriptor_set` (`protoc --descriptor_set_out`).
-//! Plaintext `http://` endpoints only for now; put TLS termination in front of the service.
+//! `https://` endpoints use the built-in public roots; add `ca_cert` (PEM) to trust a private CA.
 use aintegra_agent_sdk::{Agent, AgentCtx, AgentDescriptor, Registry};
 use aintegra_core::{AgentError, Envelope};
 use async_trait::async_trait;
@@ -9,7 +9,7 @@ use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
 use serde_json::{json, Value};
 use std::time::Duration;
-use tonic::{client::Grpc, codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder}, metadata::MetadataValue, transport::Endpoint, Code, Request, Status};
+use tonic::{client::Grpc, codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder}, metadata::MetadataValue, transport::{Certificate, ClientTlsConfig, Endpoint}, Code, Request, Status};
 use tonic_reflection::pb::v1::{server_reflection_client::ServerReflectionClient, server_reflection_request::MessageRequest, server_reflection_response::MessageResponse, ServerReflectionRequest};
 
 pub fn register(r: &mut Registry) { r.register(GrpcCall); }
@@ -59,11 +59,11 @@ impl Agent for GrpcCall {
     fn descriptor(&self) -> AgentDescriptor {
         AgentDescriptor::new("grpc", "gRPC", "Connectors", "Call a unary gRPC method with JSON request and response").schema(json!({
             "type":"object","required":["url","method"],"properties":{"url":{"type":"string","description":"http://host:port"},"method":{"type":"string","description":"package.Service/Method"},
-            "request":{},"metadata":{"type":"object"},"descriptor_set":{"type":"string","description":"base64 FileDescriptorSet; omit to use server reflection"},"timeout_ms":{"type":"integer"}}}))
+            "request":{},"metadata":{"type":"object"},"descriptor_set":{"type":"string","description":"base64 FileDescriptorSet; omit to use server reflection"},"ca_cert":{"type":"string","description":"PEM CA to trust for https"},"timeout_ms":{"type":"integer"}}}))
     }
     fn validate(&self, c: &Value) -> Result<(), Vec<String>> {
         let mut e = vec![];
-        match c.get("url").and_then(|v| v.as_str()) { Some(u) if u.starts_with("http://") => {} Some(_) => e.push("`url` must start with http:// (TLS is not supported yet)".into()), None => e.push("`url` is required".into()) }
+        match c.get("url").and_then(|v| v.as_str()) { Some(u) if u.starts_with("http://") || u.starts_with("https://") => {} Some(_) => e.push("`url` must start with http:// or https://".into()), None => e.push("`url` is required".into()) }
         match c.get("method").and_then(|v| v.as_str()) { Some(m) if m.contains('/') => {} _ => e.push("`method` must look like package.Service/Method".into()) }
         if e.is_empty() { Ok(()) } else { Err(e) }
     }
@@ -72,7 +72,13 @@ impl Agent for GrpcCall {
         let (url, method) = (ctx.require_str("url")?, ctx.require_str("method")?);
         let (service, name) = method.trim_start_matches('/').split_once('/').unwrap();
         let timeout = Duration::from_millis(ctx.config.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(15_000));
-        let channel = Endpoint::from_shared(url.to_string()).map_err(|e| AgentError::config(e.to_string()))?.connect_timeout(Duration::from_secs(5)).timeout(timeout)
+        let mut ep = Endpoint::from_shared(url.to_string()).map_err(|e| AgentError::config(e.to_string()))?.connect_timeout(Duration::from_secs(5)).timeout(timeout);
+        if url.starts_with("https://") {
+            let mut tls = ClientTlsConfig::new().with_webpki_roots();
+            if let Some(ca) = ctx.cfg_str("ca_cert") { tls = tls.ca_certificate(Certificate::from_pem(ca)); }
+            ep = ep.tls_config(tls).map_err(|e| AgentError::config(format!("bad TLS settings: {e}")))?;
+        }
+        let channel = ep
             .connect().await.map_err(|e| AgentError::new("GRPC_UNAVAILABLE", format!("cannot connect to {url}: {e}")).retryable())?;
         let pool = match ctx.cfg_str("descriptor_set") {
             Some(b) => DescriptorPool::decode(base64::engine::general_purpose::STANDARD.decode(b).map_err(|e| AgentError::config(format!("descriptor_set is not base64: {e}")))?.as_slice()).map_err(|e| AgentError::config(format!("bad descriptor_set: {e}")))?,
@@ -128,6 +134,23 @@ mod tests {
         assert_eq!(r2.body["status"], "SERVING");
         let bad = GrpcCall.execute(&ctx(json!({"url": url, "method": "grpc.health.v1.Health/Watch", "request": {}})), e()).await.unwrap_err();
         assert!(bad.message.contains("streaming"), "{bad:?}");
+    }
+
+    #[tokio::test]
+    async fn https_with_a_private_ca() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let (cert_pem, key_pem) = (cert.cert.pem(), cert.signing_key.serialize_pem());
+        let (mut reporter, svc) = tonic_health::server::health_reporter();
+        reporter.set_service_status("", tonic_health::ServingStatus::Serving).await;
+        let refl = tonic_reflection::server::Builder::configure().register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET).build_v1().unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let tls = tonic::transport::ServerTlsConfig::new().identity(tonic::transport::Identity::from_pem(&cert_pem, &key_pem));
+        tokio::spawn(async move { tonic::transport::Server::builder().tls_config(tls).unwrap().add_service(svc).add_service(refl).serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(l)).await.unwrap(); });
+        let cfg = |extra: Value| { let mut c = json!({"url": format!("https://localhost:{port}"), "method": "grpc.health.v1.Health/Check", "request": {"service": ""}}); for (k, v) in extra.as_object().unwrap() { c[k] = v.clone(); } ctx(c) };
+        let ok = GrpcCall.execute(&cfg(json!({"ca_cert": cert_pem})), Envelope::new("e", json!(null))).await.unwrap();
+        assert_eq!(ok.body["status"], "SERVING");
+        assert!(GrpcCall.execute(&cfg(json!({})), Envelope::new("e", json!(null))).await.is_err()); // an unknown CA is refused
     }
 
     #[tokio::test]
