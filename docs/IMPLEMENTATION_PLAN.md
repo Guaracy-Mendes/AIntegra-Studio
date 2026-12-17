@@ -267,6 +267,6 @@ Code + tests + docs; schema/OpenAPI updated; accessibility checked (UI); telemet
 | Deployment | Immutable versions, per-env deployments, Camel YAML route bundle export (runtime not built) |
 | Web UI | Workflows, designer, executions (live + replay), catalog, variables, deployments |
 | AI | `ai.llm`, `ai.embed`, `ai.agent` (tool-calling loop over other agents, step limit, masked) |
-| Connectors (real, tested) | HTTP, webhook.out, PostgreSQL, Redis, RabbitMQ publish/get |
+| Connectors (real, tested) | HTTP, webhook.out, GraphQL, SOAP, PostgreSQL, PGVector, Redis, RabbitMQ publish/get |
 | Editor | Monaco bundled locally (offline) in a code window for script/condition/query |
 | Not started | Camel runtime (JVM) + gRPC bridge, RBAC/OIDC, Kafka/SFTP/Mongo/Neo4j/etc. connectors, RAG, OpenTelemetry |

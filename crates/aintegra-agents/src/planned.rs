@@ -4,14 +4,14 @@ use aintegra_agent_sdk::{AgentDescriptor, Registry};
 
 const PLANNED: &[(&str, &str, &str, bool)] = &[
     ("trigger.kafka", "Kafka consumer", "Triggers", true), ("trigger.rabbit", "RabbitMQ consumer", "Triggers", false), ("trigger.file", "File / FTP poll", "Triggers", true),
-    ("kafka.produce", "Kafka produce", "Connectors", false), ("db.postgres", "PostgreSQL", "Connectors", false),
+    ("kafka.produce", "Kafka produce", "Connectors", false), 
     ("db.jdbc", "JDBC", "Connectors", true), ("mongo", "MongoDB", "Connectors", true), ("elastic", "Elasticsearch", "Connectors", true),
-    ("neo4j", "Neo4j", "Connectors", true), ("pgvector", "PGVector", "Connectors", false), ("jms", "ActiveMQ / JMS", "Connectors", true), ("ftp", "FTP / FTPS / SFTP", "Connectors", true),
-    ("aws", "AWS", "Connectors", true), ("azure", "Azure", "Connectors", true), ("gcp", "Google Cloud", "Connectors", true), ("graphql", "GraphQL", "Connectors", false),
-    ("grpc", "gRPC", "Connectors", false), ("soap", "SOAP / WSDL", "Connectors", true), ("keycloak", "Keycloak", "Connectors", true), ("ldap", "LDAP", "Connectors", true),
+    ("neo4j", "Neo4j", "Connectors", true), ("jms", "ActiveMQ / JMS", "Connectors", true), ("ftp", "FTP / FTPS / SFTP", "Connectors", true),
+    ("aws", "AWS", "Connectors", true), ("azure", "Azure", "Connectors", true), ("gcp", "Google Cloud", "Connectors", true), 
+    ("grpc", "gRPC", "Connectors", false), ("keycloak", "Keycloak", "Connectors", true), ("ldap", "LDAP", "Connectors", true),
     ("servicenow", "ServiceNow", "Connectors", true), ("zendesk", "Zendesk", "Connectors", true), ("stripe", "Stripe", "Connectors", true), ("whatsapp", "WhatsApp", "Connectors", true),
     ("xdm", "X / Twitter DM", "Connectors", true), ("smpp", "SMPP", "Connectors", true), ("asterisk", "Asterisk", "Connectors", true), ("reactive", "Reactive Streams", "Connectors", false),
-    ("api.catalog", "Catalog API call", "API calls", false), ("ai.rag", "RAG query", "AI & Agents", false),
+    
 ];
 
 pub fn declare_all(r: &mut Registry) {
