@@ -353,3 +353,18 @@ async fn file_trigger_runs_once_per_matching_file() {
     assert!(dir.join("skip.txt").exists() && !dir.join("a.csv").exists()); // only matching files are claimed, and each only once
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_executes_a_single_agent_with_resolved_secrets() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"id":"","name":"tok","scope":"global","secure":true,"value":"hunter2"})).await;
+    let url = format!("{base}/v1/agents/data.map/execute");
+    let (st, out) = jsend(&c, reqwest::Method::POST, &url, json!({"config":{"mapping":{"who":"${body.name}","k":"${secret.tok}"}},"body":{"name":"ana"}})).await;
+    assert_eq!(st, 200, "{out}");
+    assert_eq!(out["body"], json!({"who":"ana","k":"••••••"})); // resolved, then masked
+    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/flow.decision/execute"), json!({})).await.0, 400);
+    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/nope/execute"), json!({})).await.0, 404);
+    let (st, e) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/data.map/execute"), json!({"config":{}})).await;
+    assert_eq!(st, 422, "{e}");
+}

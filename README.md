@@ -54,6 +54,10 @@ Set `AINTEGRA_API_TOKEN` (admin) to require `Authorization: Bearer <token>` on `
 - **OIDC / JWT login:** set `AINTEGRA_JWT_JWKS_URL` (RS256/ES256 keys from Keycloak, Auth0, Entra ID…) or `AINTEGRA_JWT_SECRET` (HS256), plus optional `AINTEGRA_JWT_ISSUER` and `AINTEGRA_JWT_AUDIENCE`. Bearer JWTs are verified locally. The role comes from the `aintegra_role`, `role` or `roles` claim (or Keycloak's `realm_access.roles`): `admin`, `editor` or `viewer` (default `viewer`). The audit log records `preferred_username`.
 - **OpenTelemetry:** set `OTEL_EXPORTER_OTLP_ENDPOINT` (for example `http://localhost:4318`) and every finished execution is exported to `/v1/traces` as one trace, with a span per task. HTTP agents also forward a W3C `traceparent` header.
 
+## Camel runtime
+
+`camel-runtime/` is a small Apache Camel 4 (JVM) runtime for deployments. Build it with `mvn -f camel-runtime/pom.xml package`, then run `java -jar camel-runtime/target/aintegra-camel-runtime-0.1.0.jar <bundle dir>`, where the directory holds a deployment bundle (`GET /v1/deployments/{id}/bundle`: the YAML routes plus `manifest.json`). Webhook triggers become Camel `platform-http` endpoints (port `PORT`, default 8081), control flow becomes Camel EIPs (choice, split, doTry, multicast), and every `aintegra:<agent>` step calls back to the server (`AINTEGRA_URL`, `AINTEGRA_API_TOKEN`) through `POST /v1/agents/{type}/execute`. That bridge resolves `${secret.x}` references on the server, so secrets never reach the Camel process. Task retries, timeouts and `mapToProperties` are not applied yet in the Camel runtime. `scripts/camel-prepare-bundle.sh` creates a sample bundle.
+
 ## Web UI
 
     cd web && npm install && npm run build      # then the API serves web/dist at http://127.0.0.1:8080/

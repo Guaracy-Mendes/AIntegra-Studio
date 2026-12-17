@@ -1,0 +1,34 @@
+package io.aintegra.camel;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.camel.Exchange;
+import org.apache.camel.support.DefaultProducer;
+
+/** Sends the exchange body (JSON) plus the task's configured settings to the bridge and replaces the body with the agent output. */
+public class AIntegraProducer extends DefaultProducer {
+    private final AIntegraEndpoint endpoint;
+    public AIntegraProducer(AIntegraEndpoint endpoint) { super(endpoint); this.endpoint = endpoint; }
+
+    @Override
+    public void process(Exchange ex) throws Exception {
+        String text = ex.getIn().getBody(String.class);
+        JsonNode body = text == null || text.isBlank() ? Bridge.JSON.nullNode() : Bridge.JSON.readTree(text);
+        ObjectNode req = Bridge.JSON.createObjectNode();
+        req.set("body", body);
+        req.put("execution_id", ex.getExchangeId());
+        ObjectNode props = req.putObject("properties");
+        ex.getProperties().forEach((k, v) -> { if (k.startsWith("aintegra.") && v != null) props.put(k.substring(9), String.valueOf(v)); });
+        Manifest m = Manifest.get();
+        if (m != null) {
+            req.set("config", m.config(endpoint.getTask()));
+            if (m.workflowId() != null) req.put("workflow_id", m.workflowId());
+        }
+        JsonNode out = RuntimeBridge.bridge().execute(endpoint.getAgentType(), req);
+        ex.getMessage().setBody(Bridge.JSON.writeValueAsString(out.path("body")));
+        ex.getMessage().setHeader(Exchange.CONTENT_TYPE, "application/json");
+        JsonNode status = out.path("attributes").path("http").path("status");
+        if (status.isNumber()) ex.getMessage().setHeader(Exchange.HTTP_RESPONSE_CODE, status.asInt());
+        out.path("headers").fields().forEachRemaining(h -> { if (h.getValue().isTextual()) ex.getMessage().setHeader(h.getKey(), h.getValue().asText()); });
+    }
+}

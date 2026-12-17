@@ -71,6 +71,7 @@ pub fn app(state: AppState) -> Router {
         .route("/healthz", get(|| async { Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})) }))
         .route("/metrics", get(metrics))
         .route("/v1/agents", get(agents))
+        .route("/v1/agents/{type_id}/execute", post(execute_agent))
         .route("/v1/schemas/mock", post(|Json(sc): Json<Value>| async move { Json(json!({"mock": aintegra_catalog::mock_from_schema(&sc)})) }))
         .route("/v1/schemas/envelope", get(|| async { Json(serde_json::to_value(schemars::schema_for!(Envelope)).unwrap()) }))
         .route("/v1/workflows", get(list_workflows).post(create_workflow))
@@ -104,6 +105,34 @@ pub fn app(state: AppState) -> Router {
 }
 
 // ---------- catalog of agents ----------
+/// Runs one agent outside a workflow. This is the bridge the Camel runtime calls for every `aintegra:<type>` step:
+/// the config is resolved against the supplied envelope and the workflow's variables (so `${secret.x}` works),
+/// and secrets are masked in the returned envelope.
+async fn execute_agent(State(s): State<AppState>, Path(type_id): Path<String>, Json(req): Json<Value>) -> R {
+    use aintegra_core::expr::{ExprCtx, Interp, Report};
+    if type_id.starts_with("trigger.") || matches!(type_id.as_str(), "flow.decision" | "flow.loop" | "flow.try" | "flow.parallel") { return Err(ApiError::bad(format!("`{type_id}` is control flow and cannot be executed on its own"))); }
+    let agent = s.engine.registry.get(&type_id).ok_or_else(|| ApiError::not_found("agent type"))?;
+    let (vars, globals, secrets) = variables_for(&s, req["workflow_id"].as_str().unwrap_or(""));
+    let mut env = aintegra_core::Envelope::new(req["execution_id"].as_str().unwrap_or("bridge"), req["body"].clone());
+    if let Some(h) = req["headers"].as_object() { env.headers = h.clone(); }
+    if let Some(p) = req["properties"].as_object() { env.properties = p.clone(); }
+    let ctx = ExprCtx { vars: vars.clone(), globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), body: env.body.clone(), headers: Value::Object(env.headers.clone()), props: Value::Object(env.properties.clone()), ..Default::default() };
+    let raw = agent.descriptor().raw_config_keys;
+    let (interp, mut rep) = (Interp::new(&ctx), Report::default());
+    let cfg = match &req["config"] {
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| Ok((k.clone(), if raw.contains(k) { v.clone() } else { interp.resolve_value(v, &mut rep)? }))).collect::<Result<_, aintegra_core::expr::ExprError>>().map_err(|e| ApiError::bad(e.to_string()))?),
+        _ => json!({}),
+    };
+    let actx = aintegra_agent_sdk::AgentCtx { task_id: format!("bridge:{type_id}"), attempt: 1, config: cfg, vars, props: Value::Object(env.properties.clone()), scope: json!({}),
+        log: std::sync::Arc::new(aintegra_agent_sdk::NullSink), script: s.engine.script.clone(), tools: None };
+    let mut masker = aintegra_core::mask::Masker::new();
+    masker.extend(secrets.values().cloned());
+    match agent.execute(&actx, env).await {
+        Ok(out) => Ok(Json(masker.mask_value(&out.as_value()))),
+        Err(e) => Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, &e.code, masker.mask_str(&e.message))),
+    }
+}
+
 async fn agents(State(s): State<AppState>) -> Json<Value> {
     let mut items = serde_json::to_value(s.engine.registry.descriptors()).unwrap();
     // control-flow nodes are executed by the engine itself
