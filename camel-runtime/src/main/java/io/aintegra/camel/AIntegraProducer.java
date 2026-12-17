@@ -37,11 +37,12 @@ public class AIntegraProducer extends DefaultProducer {
                 Thread.sleep(m.backoffMs(endpoint.getTask()) * (1L << (attempt - 1)));
             }
         }
-        ex.getMessage().setBody(Bridge.JSON.writeValueAsString(out.path("body")));
+        final JsonNode result = out;
+        ex.getMessage().setBody(Bridge.JSON.writeValueAsString(result.path("body")));
         // mapToProperties: "$.body.a.b" (or "$.a.b" on the envelope) becomes an exchange property aintegra.<name>
         if (m != null) m.mapToProperties(endpoint.getTask()).fields().forEachRemaining(e -> {
             if (!e.getValue().isTextual() || !e.getValue().asText().startsWith("$.")) return;
-            JsonNode n = out;
+            JsonNode n = result;
             for (String part : e.getValue().asText().substring(2).split("\\.")) n = n.path(part);
             if (!n.isMissingNode()) ex.setProperty("aintegra." + e.getKey(), n.isValueNode() ? n.asText() : n.toString());
         });
