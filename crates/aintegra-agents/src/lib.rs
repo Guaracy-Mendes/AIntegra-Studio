@@ -1,5 +1,6 @@
 //! Native Rust agents (format, data, http, flow, ai) and the default registry.
 pub mod ai;
+pub mod aws;
 pub mod data;
 pub mod db;
 pub mod flow;
@@ -26,6 +27,7 @@ pub fn default_registry() -> Registry {
     rabbit::register(&mut r);
     webapis::register(&mut r);
     preset::register(&mut r);
+    aws::register(&mut r);
     rag::register(&mut r);
     planned::declare_all(&mut r);
     r

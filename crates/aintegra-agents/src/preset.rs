@@ -9,9 +9,9 @@ use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Body { None, Json, Form }
+enum Body { None, Json, Form, Kafka, Raw }
 #[derive(Clone, Copy)]
-enum Auth { ApiKeyHeader, Bearer, Basic, ZendeskToken }
+enum Auth { ApiKeyHeader, Bearer, Basic, ZendeskToken, Optional }
 
 struct Op { name: &'static str, method: &'static str, path: &'static str, body: Body }
 struct Preset { id: &'static str, label: &'static str, desc: &'static str, auth: Auth, default_base: &'static str, base_from: &'static str, ops: &'static [Op] }
@@ -33,6 +33,21 @@ static PRESETS: &[Preset] = &[
         op("query", "GET", "/api/now/table/{table}", Body::None), op("update_record", "PATCH", "/api/now/table/{table}/{sys_id}", Body::Json)] },
     Preset { id: "whatsapp", label: "WhatsApp", desc: "Send messages with the WhatsApp Cloud API", auth: Auth::Bearer, default_base: "https://graph.facebook.com/v20.0", base_from: "", ops: &[
         op("send_message", "POST", "/{phone_number_id}/messages", Body::Json)] },
+    Preset { id: "kafka", label: "Kafka (REST proxy)", desc: "Produce records through a Confluent-compatible REST proxy", auth: Auth::Optional, default_base: "", base_from: "", ops: &[
+        op("produce", "POST", "/topics/{topic}", Body::Kafka)] },
+    Preset { id: "keycloak", label: "Keycloak", desc: "Admin REST: users and tokens", auth: Auth::Optional, default_base: "", base_from: "", ops: &[
+        op("get_token", "POST", "/realms/{realm}/protocol/openid-connect/token", Body::Form), op("list_users", "GET", "/admin/realms/{realm}/users", Body::None),
+        op("get_user", "GET", "/admin/realms/{realm}/users/{id}", Body::None), op("create_user", "POST", "/admin/realms/{realm}/users", Body::Json),
+        op("delete_user", "DELETE", "/admin/realms/{realm}/users/{id}", Body::None)] },
+    Preset { id: "neo4j", label: "Neo4j", desc: "Run Cypher through the HTTP transactional endpoint", auth: Auth::Basic, default_base: "", base_from: "", ops: &[
+        op("cypher", "POST", "/db/{database}/tx/commit", Body::Json)] },
+    Preset { id: "gcp", label: "Google Cloud", desc: "Pub/Sub publish, Cloud Storage objects and BigQuery queries (OAuth token)", auth: Auth::Bearer, default_base: "", base_from: "", ops: &[
+        op("pubsub_publish", "POST", "https://pubsub.googleapis.com/v1/projects/{project}/topics/{topic}:publish", Body::Json),
+        op("storage_get", "GET", "https://storage.googleapis.com/storage/v1/b/{bucket}/o/{object}", Body::None),
+        op("bigquery_query", "POST", "https://bigquery.googleapis.com/bigquery/v2/projects/{project}/queries", Body::Json)] },
+    Preset { id: "azure", label: "Azure", desc: "Blob storage and Service Bus REST (SAS or bearer token)", auth: Auth::Optional, default_base: "", base_from: "", ops: &[
+        op("blob_get", "GET", "/{container}/{blob}", Body::None), op("blob_put", "PUT", "/{container}/{blob}", Body::Raw),
+        op("servicebus_send", "POST", "/{queue}/messages", Body::Json)] },
 ];
 
 pub fn register(r: &mut Registry) { for p in PRESETS { r.register(PresetAgent(p)); } }
@@ -88,8 +103,9 @@ impl Agent for PresetAgent {
         let op = p.ops.iter().find(|o| Some(o.name) == ctx.cfg_str("operation")).unwrap();
         let base = if let Some(b) = ctx.cfg_str("base_url") { b.trim_end_matches('/').to_string() }
             else if !p.default_base.is_empty() { p.default_base.to_string() }
+            else if p.id == "gcp" { String::new() }
             else {
-                let sub = ctx.cfg_str(p.base_from).ok_or_else(|| AgentError::config(format!("`base_url` or `{}` is required", p.base_from)))?;
+                let sub = ctx.cfg_str(p.base_from).ok_or_else(|| AgentError::config(if p.base_from.is_empty() { "`base_url` is required".to_string() } else { format!("`base_url` or `{}` is required", p.base_from) }))?;
                 match p.id { "zendesk" => format!("https://{sub}.zendesk.com"), "servicenow" => format!("https://{sub}.service-now.com"), _ => return Err(AgentError::config("`base_url` is required")) }
             };
         let params = ctx.config.get("params").and_then(|v| v.as_object()).cloned().unwrap_or_default();
@@ -105,6 +121,7 @@ impl Agent for PresetAgent {
                 (None, Some(u), Some(pw)) => { headers.insert("authorization".into(), json!(format!("Basic {}", b64(format!("{u}:{pw}"))))); }
                 _ => {}
             },
+            Auth::Optional => { if let Some(t) = s("token").or_else(|| s("api_key")) { headers.insert("authorization".into(), json!(format!("Bearer {t}"))); } }
             Auth::Bearer => { headers.insert("authorization".into(), json!(format!("Bearer {}", s("api_key").or_else(|| s("token")).ok_or_else(|| miss("api_key"))?))); }
             Auth::Basic => { headers.insert("authorization".into(), json!(format!("Basic {}", b64(format!("{}:{}", s("username").ok_or_else(|| miss("username"))?, s("password").ok_or_else(|| miss("password"))?))))); }
             Auth::ZendeskToken => { headers.insert("authorization".into(), json!(format!("Basic {}", b64(format!("{}/token:{}", s("email").ok_or_else(|| miss("email"))?, s("api_key").ok_or_else(|| miss("api_key"))?))))); }
@@ -113,13 +130,17 @@ impl Agent for PresetAgent {
         let body = match op.body {
             Body::None => None,
             Body::Json => { headers.insert("content-type".into(), json!("application/json")); Some(body_cfg) }
+            Body::Kafka => { headers.insert("content-type".into(), json!("application/vnd.kafka.json.v2+json")); Some(body_cfg) }
+            Body::Raw => { headers.insert("x-ms-blob-type".into(), json!("BlockBlob")); Some(match body_cfg { Value::String(t) => Value::String(t), Value::Null => Value::String(String::new()), o => Value::String(o.to_string()) }) }
             Body::Form => {
                 headers.insert("content-type".into(), json!("application/x-www-form-urlencoded"));
                 let mut pairs = vec![]; form(&body_cfg, "", &mut pairs);
                 Some(Value::String(serde_urlencoded::to_string(&pairs).unwrap_or_default()))
             }
         };
-        let url = format!("{base}{path}");
+        let url = if !path.starts_with("http") { format!("{base}{path}") }
+            else if ctx.cfg_str("base_url").is_some() { format!("{base}/{}", path.splitn(4, '/').nth(3).unwrap_or("")) } // test / proxy override of a fixed host
+            else { path.clone() };
         ctx.info(format!("{} {}{}", op.method, p.label, path));
         let out = call(&client(), op.method, &url, Some(&headers), Some(&query), body.as_ref(), 30_000).await?;
         let mut env = input.with_body(out["body"].clone());
@@ -193,6 +214,20 @@ mod tests {
         let r = seen.lock().unwrap().clone();
         assert!(r[0].starts_with("GET /api/now/table/incident/abc?sysparm_fields=number"), "{}", r[0]);
         assert!(r[1].starts_with("POST /123/messages"), "{}", r[1]);
+    }
+    #[tokio::test] async fn kafka_neo4j_gcp_azure_keycloak_shapes() {
+        let (u, seen) = stub(r#"{}"#).await;
+        run("kafka", json!({"operation":"produce","base_url":u,"params":{"topic":"orders"},"body":{"records":[{"key":"1","value":{"a":1}}]}})).await.unwrap();
+        run("neo4j", json!({"operation":"cypher","base_url":u,"username":"neo4j","password":"pw","params":{"database":"neo4j"},"body":{"statements":[{"statement":"RETURN 1"}]}})).await.unwrap();
+        run("gcp", json!({"operation":"pubsub_publish","base_url":u,"token":"ya29","params":{"project":"p","topic":"t"},"body":{"messages":[{"data":"aGk="}]}})).await.unwrap();
+        run("azure", json!({"operation":"blob_put","base_url":u,"params":{"container":"c","blob":"a.txt","sv":"2024"},"body":"hello"})).await.unwrap();
+        run("keycloak", json!({"operation":"get_token","base_url":u,"params":{"realm":"r"},"body":{"grant_type":"client_credentials","client_id":"x","client_secret":"y"}})).await.unwrap();
+        let r = seen.lock().unwrap().clone();
+        assert!(r[0].starts_with("POST /topics/orders ") && r[0].to_lowercase().contains("content-type: application/vnd.kafka.json.v2+json"), "{}", r[0]);
+        assert!(r[1].starts_with("POST /db/neo4j/tx/commit ") && r[1].contains("Basic "), "{}", r[1]);
+        assert!(r[2].starts_with("POST /v1/projects/p/topics/t:publish ") && r[2].contains("Bearer ya29"), "{}", r[2]);
+        assert!(r[3].starts_with("PUT /c/a.txt?sv=2024 ") && r[3].to_lowercase().contains("x-ms-blob-type: blockblob") && r[3].ends_with("hello"), "{}", r[3]);
+        assert!(r[4].starts_with("POST /realms/r/protocol/openid-connect/token ") && r[4].contains("grant_type=client_credentials"), "{}", r[4]);
     }
     #[tokio::test] async fn config_errors_are_clear() {
         assert!(run("stripe", json!({"operation":"nope","api_key":"k"})).await.unwrap_err().message.contains("unknown operation"));
