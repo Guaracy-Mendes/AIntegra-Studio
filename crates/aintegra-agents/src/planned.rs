@@ -6,7 +6,7 @@ const PLANNED: &[(&str, &str, &str, bool)] = &[
      
     
     ("db.jdbc", "JDBC", "Connectors", true), 
-    ("jms", "ActiveMQ / JMS", "Connectors", true), ("ftp", "FTP / FTPS / SFTP", "Connectors", true),
+    ("jms", "ActiveMQ / JMS", "Connectors", true), 
     
     ("grpc", "gRPC", "Connectors", false), 
     
