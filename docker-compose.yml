@@ -1,0 +1,17 @@
+# Local, air-gapped-friendly stack. Works with docker or podman compose.
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment: { POSTGRES_USER: aintegra, POSTGRES_PASSWORD: aintegra, POSTGRES_DB: aintegra }
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U aintegra"], interval: 5s, retries: 10 }
+  # Optional local LLM (OpenAI-compatible endpoint at :11434/v1)
+  ollama:
+    image: ollama/ollama
+    profiles: ["llm"]
+    ports: ["11434:11434"]
+    volumes: [ollama:/root/.ollama]
+volumes: { pgdata: {}, ollama: {} }

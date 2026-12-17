@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIntegra — UI mockup</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <button class="ib" id="navtog" aria-label="Collapse or expand navigation" title="Collapse / expand navigation"></button>
+    <div class="brand"><b>AI</b> <span class="bt">AIntegra</span></div>
+    <select class="sel" id="proj" aria-label="Project"><option>ERP Integrations</option><option>Customer 360</option></select>
+    <select class="sel" id="env" aria-label="Environment"><option>dev</option><option>test</option><option>prod</option></select>
+    <div class="grow"></div>
+    <div class="kbd-search" id="openpal" role="button" tabindex="0">Search or run a command <kbd>Ctrl K</kbd></div>
+    <button class="ib" id="theme" aria-label="Toggle theme" title="Toggle light/dark"></button>
+    <div class="avatar" title="Dana R. — Developer">DR</div>
+  </header>
+  <nav id="nav" aria-label="Main"></nav>
+  <main id="view"></main>
+  <div class="grip" id="navgrip" data-var="--nav-w" data-def="208" data-min="56" data-max="340" title="Drag to resize · double-click to reset"></div>
+</div>
+<div id="modal-root"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="assets/core.js"></script>
+<script src="assets/designer.js"></script>
+<script src="assets/executions.js"></script>
+<script src="assets/other.js"></script>
+</body>
+</html>

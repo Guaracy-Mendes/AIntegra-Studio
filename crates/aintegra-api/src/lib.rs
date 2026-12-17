@@ -1,0 +1,390 @@
+//! HTTP API: workflows & versions, variables, deployments, executions (+ SSE), webhook ingress.
+pub mod db;
+
+use aintegra_core::{Envelope, EventKind, ExecEvent};
+use aintegra_engine::{Engine, ExecStatus, RunRequest, Workflow};
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, Method, StatusCode},
+    response::{sse::{Event, KeepAlive, Sse}, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use db::*;
+use futures::Stream;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::{collections::HashMap, convert::Infallible, sync::Arc};
+use tokio::sync::broadcast::error::RecvError;
+
+#[derive(Clone)]
+pub struct AppState { pub engine: Engine, pub db: Arc<Db> }
+
+impl AppState {
+    pub fn new() -> Self {
+        let reg = Arc::new(aintegra_agents::default_registry());
+        Self { engine: Engine::new(reg, Arc::new(aintegra_script::QuickJs::default())), db: Arc::new(Db::default()) }
+    }
+}
+impl Default for AppState { fn default() -> Self { Self::new() } }
+
+pub struct ApiError(StatusCode, String, String);
+impl ApiError {
+    fn new(s: StatusCode, code: &str, m: impl Into<String>) -> Self { Self(s, code.into(), m.into()) }
+    fn not_found(what: &str) -> Self { Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", format!("{what} not found")) }
+    fn bad(m: impl Into<String>) -> Self { Self::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", m) }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response { (self.0, Json(json!({"error": {"code": self.1, "message": self.2}}))).into_response() }
+}
+type R<T = Json<Value>> = Result<T, ApiError>;
+
+pub fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})) }))
+        .route("/v1/agents", get(agents))
+        .route("/v1/schemas/envelope", get(|| async { Json(serde_json::to_value(schemars::schema_for!(Envelope)).unwrap()) }))
+        .route("/v1/workflows", get(list_workflows).post(create_workflow))
+        .route("/v1/workflows/{id}", get(get_workflow).put(update_workflow).delete(delete_workflow))
+        .route("/v1/workflows/{id}/validate", post(validate_workflow))
+        .route("/v1/workflows/{id}/publish", post(publish_workflow))
+        .route("/v1/workflows/{id}/versions", get(list_versions))
+        .route("/v1/workflows/{id}/diff", get(diff_versions))
+        .route("/v1/workflows/{id}/run", post(run_workflow))
+        .route("/v1/workflows/{id}/deploy", post(deploy))
+        .route("/v1/deployments", get(list_deployments))
+        .route("/v1/variables", get(list_vars).post(create_var))
+        .route("/v1/variables/{id}", axum::routing::put(update_var).delete(delete_var))
+        .route("/v1/variables/{id}/reveal", post(reveal_var))
+        .route("/v1/audit", get(|State(s): State<AppState>| async move { Json(json!({"items": s.db.inner.read().unwrap().audit.iter().rev().take(200).collect::<Vec<_>>()})) }))
+        .route("/v1/executions", get(list_execs))
+        .route("/v1/executions/stream", get(exec_stream))
+        .route("/v1/executions/{id}", get(get_exec))
+        .route("/v1/executions/{id}/tasks", get(exec_tasks))
+        .route("/v1/executions/{id}/events", get(exec_events))
+        .route("/v1/executions/{id}/stream", get(exec_events_stream))
+        .route("/v1/executions/{id}/cancel", post(cancel_exec))
+        .route("/hooks/{*path}", axum::routing::any(ingress))
+        .with_state(state)
+}
+
+// ---------- catalog of agents ----------
+async fn agents(State(s): State<AppState>) -> Json<Value> {
+    let mut items = serde_json::to_value(s.engine.registry.descriptors()).unwrap();
+    // control-flow nodes are executed by the engine itself
+    let ctl = [("flow.decision", "Decision", "Branch on a condition (edge labels true/false)"), ("flow.loop", "Loop", "For-each over an array; children run per item"),
+               ("flow.try", "Try / Catch", "Lanes: try, catch, finally"), ("flow.parallel", "Parallel", "Run branches concurrently")];
+    for (id, label, d) in ctl {
+        items.as_array_mut().unwrap().push(json!({"type_id": id, "label": label, "category": "Flow control", "backend": "rust", "description": d, "config_schema": {"type":"object"}, "raw_config_keys": [], "implemented": true}));
+    }
+    Json(json!({"items": items}))
+}
+
+// ---------- workflows ----------
+fn rec_summary(r: &WorkflowRec) -> Value {
+    json!({"id": r.id, "name": r.name, "description": r.description, "updated_at": r.updated_at, "latest_version": r.versions.last().map(|v| v.version),
+           "mode": r.draft.get("mode").cloned().unwrap_or(json!("sync")), "nodes": r.draft.get("nodes").and_then(|n| n.as_array()).map(|a| a.len()).unwrap_or(0)})
+}
+
+async fn list_workflows(State(s): State<AppState>) -> Json<Value> {
+    let g = s.db.inner.read().unwrap();
+    Json(json!({"items": g.order.iter().filter_map(|i| g.workflows.get(i)).map(rec_summary).collect::<Vec<_>>()}))
+}
+
+fn parse_wf(doc: &Value) -> Result<Workflow, ApiError> { serde_json::from_value(doc.clone()).map_err(|e| ApiError::bad(format!("invalid workflow document: {e}"))) }
+
+async fn create_workflow(State(s): State<AppState>, Json(mut doc): Json<Value>) -> R<(StatusCode, Json<Value>)> {
+    let name = doc.get("name").and_then(|v| v.as_str()).filter(|n| !n.trim().is_empty()).ok_or_else(|| ApiError::bad("`name` is required"))?.to_string();
+    let id = doc.get("id").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| aintegra_core::new_id("wf"));
+    doc["id"] = json!(id);
+    if doc.get("nodes").is_none() { doc["nodes"] = json!([]); }
+    parse_wf(&doc)?;
+    let mut g = s.db.inner.write().unwrap();
+    if g.workflows.contains_key(&id) { return Err(ApiError::new(StatusCode::CONFLICT, "CONFLICT", "workflow id already exists")); }
+    let desc = doc.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let rec = WorkflowRec { id: id.clone(), name, description: desc, draft: doc, updated_at: Utc::now(), versions: vec![] };
+    let out = json!({"summary": rec_summary(&rec), "draft": rec.draft});
+    g.order.push(id.clone());
+    g.workflows.insert(id, rec);
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+async fn get_workflow(State(s): State<AppState>, Path(id): Path<String>) -> R {
+    let g = s.db.inner.read().unwrap();
+    let r = g.workflows.get(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    Ok(Json(json!({"summary": rec_summary(r), "draft": r.draft, "versions": r.versions.iter().map(|v| json!({"version": v.version, "hash": v.hash, "published_at": v.published_at, "note": v.note})).collect::<Vec<_>>()})))
+}
+
+async fn update_workflow(State(s): State<AppState>, Path(id): Path<String>, Json(mut doc): Json<Value>) -> R {
+    doc["id"] = json!(id);
+    parse_wf(&doc)?;
+    let mut g = s.db.inner.write().unwrap();
+    let r = g.workflows.get_mut(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    if let Some(n) = doc.get("name").and_then(|v| v.as_str()) { r.name = n.to_string(); }
+    r.draft = doc;
+    r.updated_at = Utc::now();
+    Ok(Json(rec_summary(r)))
+}
+
+async fn delete_workflow(State(s): State<AppState>, Path(id): Path<String>) -> R<StatusCode> {
+    let mut g = s.db.inner.write().unwrap();
+    g.workflows.remove(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    g.order.retain(|x| x != &id);
+    g.deployments.retain(|d| d.workflow_id != id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn validate_workflow(State(s): State<AppState>, Path(id): Path<String>) -> R {
+    let doc = s.db.inner.read().unwrap().workflows.get(&id).ok_or_else(|| ApiError::not_found("workflow"))?.draft.clone();
+    let issues = parse_wf(&doc)?.validate(&s.engine.registry);
+    Ok(Json(json!({"valid": !issues.iter().any(|i| i.level == "error"), "issues": issues})))
+}
+
+#[derive(Deserialize, Default)]
+struct PublishReq { #[serde(default)] note: String }
+
+async fn publish_workflow(State(s): State<AppState>, Path(id): Path<String>, body: Option<Json<PublishReq>>) -> R<(StatusCode, Json<Value>)> {
+    let note = body.map(|b| b.0.note).unwrap_or_default();
+    let mut g = s.db.inner.write().unwrap();
+    let r = g.workflows.get_mut(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    let issues = parse_wf(&r.draft)?.validate(&s.engine.registry);
+    if issues.iter().any(|i| i.level == "error") {
+        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_FAILED", format!("{}", serde_json::to_string(&issues).unwrap_or_default())));
+    }
+    let hash = content_hash(&r.draft);
+    if let Some(last) = r.versions.last() {
+        if last.hash == hash { return Ok((StatusCode::OK, Json(json!({"version": last.version, "hash": last.hash, "unchanged": true})))); }
+    }
+    let version = r.versions.last().map(|v| v.version + 1).unwrap_or(1);
+    r.versions.push(Version { version, hash: hash.clone(), published_at: Utc::now(), note, doc: r.draft.clone() });
+    g.audit("workflow.publish", &format!("{id}@v{version}"));
+    Ok((StatusCode::CREATED, Json(json!({"version": version, "hash": hash, "unchanged": false}))))
+}
+
+async fn list_versions(State(s): State<AppState>, Path(id): Path<String>) -> R {
+    let g = s.db.inner.read().unwrap();
+    let r = g.workflows.get(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    Ok(Json(json!({"items": r.versions.iter().map(|v| json!({"version": v.version, "hash": v.hash, "published_at": v.published_at, "note": v.note, "doc": v.doc})).collect::<Vec<_>>()})))
+}
+
+#[derive(Deserialize)]
+struct DiffQ { from: u32, to: u32 }
+async fn diff_versions(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<DiffQ>) -> R {
+    let g = s.db.inner.read().unwrap();
+    let r = g.workflows.get(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    let doc = |n: u32| r.versions.iter().find(|v| v.version == n).map(|v| v.doc.clone()).ok_or_else(|| ApiError::not_found(&format!("version {n}")));
+    Ok(Json(diff(&doc(q.from)?, &doc(q.to)?)))
+}
+
+// ---------- variables ----------
+fn mask_var(v: &Variable) -> Value {
+    let mut o = serde_json::to_value(v).unwrap();
+    if v.secure { o["value"] = json!(aintegra_core::mask::MASK); }
+    o
+}
+async fn list_vars(State(s): State<AppState>) -> Json<Value> { Json(json!({"items": s.db.inner.read().unwrap().variables.iter().map(mask_var).collect::<Vec<_>>()})) }
+async fn create_var(State(s): State<AppState>, Json(mut v): Json<Variable>) -> R<(StatusCode, Json<Value>)> {
+    if v.name.trim().is_empty() { return Err(ApiError::bad("`name` is required")); }
+    let mut g = s.db.inner.write().unwrap();
+    if g.variables.iter().any(|x| x.name == v.name && x.scope == v.scope) { return Err(ApiError::new(StatusCode::CONFLICT, "CONFLICT", "a variable with this name already exists in this scope")); }
+    v.id = aintegra_core::new_id("var"); v.updated_at = Some(Utc::now());
+    let out = mask_var(&v);
+    g.audit("variable.create", &v.name);
+    g.variables.push(v);
+    Ok((StatusCode::CREATED, Json(out)))
+}
+async fn update_var(State(s): State<AppState>, Path(id): Path<String>, Json(p): Json<Value>) -> R {
+    let mut g = s.db.inner.write().unwrap();
+    let v = g.variables.iter_mut().find(|v| v.id == id).ok_or_else(|| ApiError::not_found("variable"))?;
+    if let Some(x) = p.get("value") { if x != &json!(aintegra_core::mask::MASK) { v.value = x.clone(); } }
+    if let Some(x) = p.get("description").and_then(|x| x.as_str()) { v.description = x.into(); }
+    if let Some(x) = p.get("secure").and_then(|x| x.as_bool()) { v.secure = x; }
+    v.updated_at = Some(Utc::now());
+    let out = mask_var(v); let name = v.name.clone();
+    g.audit("variable.update", &name);
+    Ok(Json(out))
+}
+async fn delete_var(State(s): State<AppState>, Path(id): Path<String>) -> R<StatusCode> {
+    let mut g = s.db.inner.write().unwrap();
+    let n = g.variables.len(); g.variables.retain(|v| v.id != id);
+    if g.variables.len() == n { return Err(ApiError::not_found("variable")); }
+    g.audit("variable.delete", &id);
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn reveal_var(State(s): State<AppState>, Path(id): Path<String>) -> R {
+    let mut g = s.db.inner.write().unwrap();
+    let v = g.variables.iter().find(|v| v.id == id).cloned().ok_or_else(|| ApiError::not_found("variable"))?;
+    g.audit("variable.reveal", &v.name);
+    Ok(Json(json!({"id": v.id, "name": v.name, "value": v.value})))
+}
+
+/// (vars, globals, secrets) visible to a workflow.
+fn variables_for(s: &AppState, wf_id: &str) -> (Value, Value, HashMap<String, String>) {
+    let g = s.db.inner.read().unwrap();
+    let (mut vars, mut globals, mut secrets) = (Map::new(), Map::new(), HashMap::new());
+    for v in &g.variables {
+        let local = v.scope == wf_id;
+        if !(local || v.scope == "global") { continue; }
+        if v.secure { secrets.insert(v.name.clone(), v.value.as_str().map(String::from).unwrap_or_else(|| v.value.to_string())); }
+        else if local { vars.insert(v.name.clone(), v.value.clone()); }
+        else { globals.insert(v.name.clone(), v.value.clone()); }
+    }
+    (Value::Object(vars), Value::Object(globals), secrets)
+}
+
+// ---------- run / deploy ----------
+#[derive(Deserialize, Default)]
+struct RunReq {
+    #[serde(default)] body: Value,
+    #[serde(default)] mocks: bool,
+    /// `draft` (default) or a published version number.
+    #[serde(default)] version: Option<u32>,
+    #[serde(default)] headers: Map<String, Value>,
+    #[serde(default)] wait: Option<bool>,
+}
+
+fn load_doc(s: &AppState, id: &str, version: Option<u32>) -> Result<(Value, u32), ApiError> {
+    let g = s.db.inner.read().unwrap();
+    let r = g.workflows.get(id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    match version {
+        None => Ok((r.draft.clone(), 0)),
+        Some(n) => r.versions.iter().find(|v| v.version == n).map(|v| (v.doc.clone(), n)).ok_or_else(|| ApiError::not_found(&format!("version {n}"))),
+    }
+}
+
+fn request(s: &AppState, id: &str, doc: &Value, version: u32, env: &str, trigger: &str, body: Value, headers: Map<String, Value>, mocks: bool) -> Result<RunRequest, ApiError> {
+    let mut wf = parse_wf(doc)?;
+    if wf.name.is_empty() { wf.name = id.into(); }
+    let (vars, globals, secrets) = variables_for(s, id);
+    let mut r = RunRequest::new(wf, body);
+    r.version = version; r.env = env.into(); r.trigger = trigger.into(); r.headers = headers; r.use_mocks = mocks;
+    r.vars = vars; r.globals = globals; r.secrets = secrets;
+    Ok(r)
+}
+
+async fn run_workflow(State(s): State<AppState>, Path(id): Path<String>, body: Option<Json<RunReq>>) -> R<(StatusCode, Json<Value>)> {
+    let q = body.map(|b| b.0).unwrap_or_default();
+    let (doc, ver) = load_doc(&s, &id, q.version)?;
+    let wf = parse_wf(&doc)?;
+    let issues = wf.validate(&s.engine.registry);
+    if issues.iter().any(|i| i.level == "error") { return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_FAILED", serde_json::to_string(&issues).unwrap_or_default())); }
+    let wait = q.wait.unwrap_or(wf.mode == aintegra_engine::Mode::Sync);
+    let req = request(&s, &id, &doc, ver, "dev", "manual", q.body, q.headers, q.mocks)?;
+    let started = s.engine.start(req);
+    if !wait { return Ok((StatusCode::ACCEPTED, Json(json!({"execution_id": started.execution_id, "status": "running"})))); }
+    let o = started.handle.await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ENGINE", e.to_string()))?;
+    Ok((StatusCode::OK, Json(json!({"execution_id": o.execution_id, "status": o.status, "output": o.output, "error": o.error}))))
+}
+
+#[derive(Deserialize)]
+struct DeployReq { version: u32, #[serde(default = "dev")] env: String }
+fn dev() -> String { "dev".into() }
+
+async fn deploy(State(s): State<AppState>, Path(id): Path<String>, Json(q): Json<DeployReq>) -> R<(StatusCode, Json<Value>)> {
+    let (doc, _) = load_doc(&s, &id, Some(q.version))?;
+    let hash = content_hash(&doc);
+    let mut g = s.db.inner.write().unwrap();
+    // one active deployment per workflow and environment
+    for d in g.deployments.iter_mut().filter(|d| d.workflow_id == id && d.env == q.env) { d.status = "superseded".into(); }
+    let d = Deployment { id: aintegra_core::new_id("dep"), workflow_id: id.clone(), version: q.version, env: q.env.clone(), status: "active".into(), deployed_at: Utc::now(), route_bundle_hash: hash };
+    let out = serde_json::to_value(&d).unwrap();
+    g.audit("workflow.deploy", &format!("{id}@v{} → {}", q.version, q.env));
+    g.deployments.push(d);
+    Ok((StatusCode::CREATED, Json(out)))
+}
+async fn list_deployments(State(s): State<AppState>) -> Json<Value> { Json(json!({"items": s.db.inner.read().unwrap().deployments.iter().rev().collect::<Vec<_>>()})) }
+
+// ---------- webhook ingress ----------
+async fn ingress(State(s): State<AppState>, method: Method, Path(path): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    let want = format!("/{}", path.trim_matches('/'));
+    let found = {
+        let g = s.db.inner.read().unwrap();
+        g.deployments.iter().rev().filter(|d| d.status == "active").find_map(|d| {
+            let doc = g.workflows.get(&d.workflow_id)?.versions.iter().find(|v| v.version == d.version)?.doc.clone();
+            let wf: Workflow = serde_json::from_value(doc.clone()).ok()?;
+            let t = wf.trigger()?;
+            if t.type_id != "trigger.webhook" { return None; }
+            let p = t.config.get("path")?.as_str()?;
+            let m = t.config.get("method").and_then(|m| m.as_str()).unwrap_or("POST");
+            (format!("/{}", p.trim_matches('/')) == want && m.eq_ignore_ascii_case(method.as_str())).then(|| (d.clone(), doc))
+        })
+    };
+    let Some((dep, doc)) = found else { return ApiError::not_found("webhook route").into_response(); };
+    let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let payload = if body.is_empty() { Value::Null } else if ct.contains("json") { serde_json::from_slice(&body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into())) } else { Value::String(String::from_utf8_lossy(&body).into()) };
+    let hdrs: Map<String, Value> = headers.iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), json!(v)))).collect();
+    let req = match request(&s, &dep.workflow_id, &doc, dep.version, &dep.env, "webhook", payload, hdrs, false) { Ok(r) => r, Err(e) => return e.into_response() };
+    let sync = req.workflow.mode == aintegra_engine::Mode::Sync;
+    let started = s.engine.start(req);
+    if !sync { return (StatusCode::ACCEPTED, Json(json!({"execution_id": started.execution_id}))).into_response(); }
+    match started.handle.await {
+        Ok(o) if o.status == ExecStatus::Succeeded => {
+            let code = o.http.as_ref().and_then(|h| h["status"].as_u64()).unwrap_or(200) as u16;
+            let mut resp = (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), Json(o.output)).into_response();
+            resp.headers_mut().insert("x-execution-id", o.execution_id.parse().unwrap());
+            resp
+        }
+        Ok(o) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": o.error, "execution_id": o.execution_id}))).into_response(),
+        Err(e) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "ENGINE", e.to_string()).into_response(),
+    }
+}
+
+// ---------- executions ----------
+#[derive(Deserialize, Default)]
+struct ListQ { status: Option<String>, workflow_id: Option<String>, limit: Option<usize> }
+async fn list_execs(State(s): State<AppState>, Query(q): Query<ListQ>) -> Json<Value> {
+    let items = s.engine.store.list_execs(|e| {
+        q.status.as_ref().map(|st| serde_json::to_value(e.status).ok().and_then(|v| v.as_str().map(|x| x == st)).unwrap_or(false)).unwrap_or(true)
+            && q.workflow_id.as_ref().map(|w| &e.workflow_id == w).unwrap_or(true)
+    }, q.limit.unwrap_or(100).min(500));
+    Json(json!({"items": items}))
+}
+async fn get_exec(State(s): State<AppState>, Path(id): Path<String>) -> R { Ok(Json(serde_json::to_value(s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?).unwrap())) }
+async fn exec_tasks(State(s): State<AppState>, Path(id): Path<String>) -> R {
+    s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?;
+    Ok(Json(json!({"items": s.engine.store.tasks(&id)})))
+}
+#[derive(Deserialize, Default)]
+struct EvQ { after: Option<u64>, task: Option<String> }
+async fn exec_events(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<EvQ>) -> R {
+    s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?;
+    let after = q.after.unwrap_or(0);
+    Ok(Json(json!({"items": s.engine.hub.events(&id).into_iter().filter(|e| e.seq > after && q.task.as_ref().map(|t| e.task_run_id.as_ref() == Some(t) || e.task_id.as_ref() == Some(t)).unwrap_or(true)).collect::<Vec<_>>()})))
+}
+async fn cancel_exec(State(s): State<AppState>, Path(id): Path<String>) -> R {
+    s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?;
+    Ok(Json(json!({"cancelled": s.engine.cancel(&id)})))
+}
+
+fn sse_event(e: &ExecEvent) -> Event { Event::default().id(e.seq.to_string()).event("exec").json_data(e).unwrap_or_default() }
+
+/// Replay from the cursor (query `after` or `Last-Event-ID`), then follow live until the execution finishes.
+async fn exec_events_stream(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<EvQ>, headers: HeaderMap) -> R<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?;
+    let mut cursor = q.after.or_else(|| headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok())).unwrap_or(0);
+    let hub = s.engine.hub.clone();
+    let stream = async_stream::stream! {
+        'outer: loop {
+            let (replay, mut rx) = hub.subscribe(&id, cursor);
+            for e in replay { cursor = e.seq; let done = e.kind == EventKind::ExecutionFinished; yield Ok(sse_event(&e)); if done { break 'outer; } }
+            loop {
+                match rx.recv().await {
+                    Ok(e) => { if e.seq <= cursor { continue; } cursor = e.seq; let done = e.kind == EventKind::ExecutionFinished; yield Ok(sse_event(&e)); if done { break 'outer; } }
+                    Err(RecvError::Lagged(_)) => continue 'outer, // resubscribe from the cursor
+                    Err(RecvError::Closed) => break 'outer,
+                }
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn exec_stream(State(s): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut rx = s.engine.hub.exec_tx.subscribe();
+    let stream = async_stream::stream! {
+        loop { match rx.recv().await { Ok(v) => yield Ok(Event::default().event("execution").json_data(v).unwrap_or_default()), Err(RecvError::Lagged(_)) => continue, Err(_) => break } }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}

@@ -1,0 +1,120 @@
+use aintegra_api::{app, AppState};
+use serde_json::{json, Value};
+
+async fn serve(router: axum::Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    format!("http://{addr}")
+}
+async fn jget(c: &reqwest::Client, url: &str) -> Value { serde_json::from_str(&c.get(url).send().await.unwrap().text().await.unwrap()).unwrap() }
+async fn jsend(c: &reqwest::Client, m: reqwest::Method, url: &str, body: Value) -> (u16, Value) {
+    let r = c.request(m, url).header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+    let st = r.status().as_u16();
+    (st, serde_json::from_str(&r.text().await.unwrap()).unwrap_or(Value::Null))
+}
+
+fn order_workflow(upstream: &str) -> Value {
+    json!({
+        "name": "Order intake", "mode": "sync",
+        "nodes": [
+            {"id": "t", "type": "trigger.webhook", "config": {"path": "/orders", "method": "POST"}},
+            {"id": "f", "type": "data.format", "config": {"direction": "to_json", "format": "xml"}},
+            {"id": "h", "type": "http.request", "config": {"method": "POST", "url": format!("{upstream}/echo"),
+                "headers": {"x-api-key": "${secret.erp_key}"}, "body": "${body}"}, "retry": {"max_attempts": 2, "backoff_ms": 1}},
+            {"id": "r", "type": "flow.respond", "config": {"status": 201, "body": {"upstream": "${body}"}}}
+        ],
+        "edges": [["t", "f"], ["f", "h"], ["h", "r"]]
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn end_to_end_webhook_xml_http_respond_with_masked_secret() {
+    // stub upstream that echoes the request body and the api key header it received
+    let up = serve(axum::Router::new().route("/echo", axum::routing::post(|h: axum::http::HeaderMap, b: String| async move {
+        axum::Json(json!({"key_ok": h.get("x-api-key").unwrap().to_str().unwrap() == "k-12345-secret", "got": serde_json::from_str::<Value>(&b).unwrap()}))
+    }))).await;
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+
+    // secure variable is masked in listings
+    let (st, v) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"id":"","name":"erp_key","scope":"global","secure":true,"value":"k-12345-secret"})).await;
+    assert_eq!(st, 201); assert_eq!(v["value"], "••••••");
+
+    let (st, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), order_workflow(&up)).await;
+    assert_eq!(st, 201, "{w}");
+    let id = w["summary"]["id"].as_str().unwrap().to_string();
+    let (_, val) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/validate"), json!({})).await;
+    assert_eq!(val["valid"], true, "{val}");
+
+    // not deployed yet → 404
+    let r = c.post(format!("{base}/hooks/orders")).body("<o/>").send().await.unwrap();
+    assert_eq!(r.status(), 404);
+
+    let (st, p) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({"note":"first"})).await;
+    assert_eq!(st, 201); assert_eq!(p["version"], 1);
+    // publishing the same content again is a no-op
+    let (st, p2) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    assert_eq!((st, p2["unchanged"].clone()), (200, json!(true)));
+    let (st, _) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    assert_eq!(st, 201);
+
+    let r = c.post(format!("{base}/hooks/orders")).header("content-type", "application/xml")
+        .body(r#"<order id="7"><sku>A1</sku><qty>2</qty></order>"#).send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let exec_id = r.headers()["x-execution-id"].to_str().unwrap().to_string();
+    let out: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+    assert_eq!(out["upstream"]["got"]["order"]["@id"], "7", "{out}");
+    assert_eq!(out["upstream"]["key_ok"], true); // the real value reached the upstream
+
+    // consolidated per-task logs never contain the secret
+    let tasks = jget(&c, &format!("{base}/v1/executions/{exec_id}/tasks")).await;
+    assert_eq!(tasks["items"].as_array().unwrap().len(), 4);
+    let ev = jget(&c, &format!("{base}/v1/executions/{exec_id}/events")).await;
+    let dump = format!("{tasks}{ev}{}", jget(&c, &format!("{base}/v1/executions/{exec_id}")).await);
+    assert!(!dump.contains("k-12345-secret"), "secret leaked");
+    assert!(dump.contains("••••••"));
+
+    // reveal is audited
+    let vars = jget(&c, &format!("{base}/v1/variables")).await;
+    let vid = vars["items"][0]["id"].as_str().unwrap();
+    let (_, rv) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables/{vid}/reveal"), json!({})).await;
+    assert_eq!(rv["value"], "k-12345-secret");
+    assert!(jget(&c, &format!("{base}/v1/audit")).await.to_string().contains("variable.reveal"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_replays_from_cursor_and_ends_on_finish() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"s","nodes":[
+        {"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"mapping":{"a":1}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    let (st, run) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"body":{}})).await;
+    assert_eq!(st, 200, "{run}");
+    let ex = run["execution_id"].as_str().unwrap();
+    let all = c.get(format!("{base}/v1/executions/{ex}/stream")).send().await.unwrap().text().await.unwrap();
+    assert!(all.contains("id: 1\n") && all.contains("execution.finished"), "{all}");
+    let tail = c.get(format!("{base}/v1/executions/{ex}/stream")).header("last-event-id", "3").send().await.unwrap().text().await.unwrap();
+    assert!(!tail.contains("id: 3\n") && tail.contains("id: 4\n") && tail.contains("execution.finished"), "{tail}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_diff_and_validation_gate() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"v","nodes":[{"id":"t","type":"trigger.manual"}]})).await;
+    let id = w["summary"]["id"].as_str().unwrap().to_string();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&c, reqwest::Method::PUT, &format!("{base}/v1/workflows/{id}"), json!({"name":"v","nodes":[{"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{}}],"edges":[["t","m"]]})).await;
+    let (st, p) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    assert_eq!((st, p["version"].clone()), (201, json!(2)));
+    let d = jget(&c, &format!("{base}/v1/workflows/{id}/diff?from=1&to=2")).await;
+    assert_eq!(d["nodes"]["added"], json!(["m"]));
+    // unknown agent blocks publishing
+    jsend(&c, reqwest::Method::PUT, &format!("{base}/v1/workflows/{id}"), json!({"name":"v","nodes":[{"id":"x","type":"does.not.exist"}]})).await;
+    let (st, _) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    assert_eq!(st, 422);
+    let agents = jget(&c, &format!("{base}/v1/agents")).await;
+    assert!(agents["items"].as_array().unwrap().iter().any(|a| a["type_id"] == "flow.loop"));
+}

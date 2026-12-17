@@ -1,0 +1,115 @@
+//! HTTP/S request agent (direct call, no catalog).
+use aintegra_agent_sdk::{Agent, AgentCtx, AgentDescriptor, Registry};
+use aintegra_core::{AgentError, Envelope};
+use async_trait::async_trait;
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+pub fn register(r: &mut Registry) {
+    r.register(HttpRequest { id: "api.http" });
+    r.register(HttpRequest { id: "http.request" });
+    r.register(HttpRequest { id: "webhook.out" });
+}
+
+pub struct HttpRequest { id: &'static str }
+
+pub fn client() -> reqwest::Client {
+    reqwest::Client::builder().user_agent("aintegra/0.1").build().expect("http client")
+}
+
+pub async fn call(c: &reqwest::Client, method: &str, url: &str, headers: Option<&Map<String, Value>>, query: Option<&Map<String, Value>>, body: Option<&Value>, timeout_ms: u64) -> Result<Value, AgentError> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) { return Err(AgentError::config(format!("unsupported URL scheme in `{url}`"))); }
+    let m = reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes()).map_err(|_| AgentError::config(format!("bad method `{method}`")))?;
+    let mut rb = c.request(m, url).timeout(Duration::from_millis(timeout_ms));
+    if let Some(h) = headers { for (k, v) in h { rb = rb.header(k, match v { Value::String(s) => s.clone(), o => o.to_string() }); } }
+    if let Some(q) = query { let pairs: Vec<(String, String)> = q.iter().map(|(k, v)| (k.clone(), match v { Value::String(s) => s.clone(), o => o.to_string() })).collect(); rb = rb.query(&pairs); }
+    if let Some(b) = body { if !b.is_null() { rb = match b { Value::String(s) => rb.body(s.clone()), other => rb.json(other) }; } }
+    let resp = rb.send().await.map_err(|e| {
+        let ae = AgentError::new(if e.is_timeout() { "TIMEOUT" } else { "UPSTREAM_ERROR" }, format!("request to {url} failed")).retryable();
+        ae.caused_by(if e.is_timeout() { "Timeout" } else if e.is_connect() { "ConnectError" } else { "RequestError" }, e.to_string())
+    })?;
+    let status = resp.status();
+    let hdrs: Map<String, Value> = resp.headers().iter().map(|(k, v)| (k.to_string(), json!(v.to_str().unwrap_or_default()))).collect();
+    let is_json = hdrs.get("content-type").and_then(|v| v.as_str()).map(|s| s.contains("json")).unwrap_or(false);
+    let text = resp.text().await.map_err(|e| AgentError::new("UPSTREAM_ERROR", "failed to read response body").retryable().caused_by("ReadError", e.to_string()))?;
+    let body = if is_json { serde_json::from_str(&text).unwrap_or(Value::String(text.clone())) } else { Value::String(text.clone()) };
+    let out = json!({"status": status.as_u16(), "headers": hdrs, "body": body});
+    if status.is_server_error() || status.as_u16() == 429 {
+        return Err(AgentError::new("UPSTREAM_ERROR", format!("HTTP {} from {url}", status)).retryable().with_details(out));
+    }
+    if status.is_client_error() {
+        return Err(AgentError::new("HTTP_ERROR", format!("HTTP {} from {url}", status)).with_details(out));
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl Agent for HttpRequest {
+    fn descriptor(&self) -> AgentDescriptor {
+        let (label, desc) = match self.id { "webhook.out" => ("Webhook (outbound)", "Signed POST to a URL"), _ => ("HTTP/S request", "Direct HTTP call, no catalog") };
+        AgentDescriptor::new(self.id, label, if self.id == "webhook.out" { "Connectors" } else { "API calls" }, desc).schema(json!({
+            "type":"object","required":["url"],"properties":{"method":{"enum":["GET","POST","PUT","PATCH","DELETE"]},"url":{"type":"string"},
+            "headers":{"type":"object"},"query":{"type":"object"},"body":{},"timeout_ms":{"type":"integer"}}}))
+    }
+    fn validate(&self, c: &Value) -> Result<(), Vec<String>> { if c.get("url").is_none() { Err(vec!["`url` is required".into()]) } else { Ok(()) } }
+    async fn execute(&self, ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
+        let url = ctx.require_str("url")?;
+        let method = ctx.cfg_str_or("method", if self.id == "webhook.out" { "POST" } else { "GET" });
+        let headers = ctx.config.get("headers").and_then(|v| v.as_object()).cloned();
+        let query = ctx.config.get("query").and_then(|v| v.as_object());
+        let timeout = ctx.config.get("timeout_ms").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(15_000);
+        ctx.info(format!("{method} {url}"));
+        let out = call(&client(), method, url, headers.as_ref(), query, ctx.config.get("body"), timeout).await?;
+        let mut env = input.with_body(out["body"].clone());
+        env.attributes.insert("http".into(), json!({"status": out["status"], "headers": out["headers"]}));
+        Ok(env)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::ctx;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Minimal one-shot HTTP server used instead of an external dependency.
+    async fn serve(status: &'static str, ctype: &'static str, body: &'static str) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = l.accept().await {
+                    let mut buf = [0u8; 2048]; let _ = s.read(&mut buf).await;
+                    let r = format!("HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(r.as_bytes()).await;
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test] async fn get_json() {
+        let u = serve("200 OK", "application/json", "{\"id\":\"C-1\"}").await;
+        let o = HttpRequest { id: "api.http" }.execute(&ctx(json!({"url": u})), Envelope::new("e", json!(null))).await.unwrap();
+        assert_eq!(o.body, json!({"id": "C-1"}));
+        assert_eq!(o.attributes["http"]["status"], 200);
+    }
+    #[tokio::test] async fn server_error_is_retryable() {
+        let u = serve("502 Bad Gateway", "text/plain", "bad").await;
+        let e = HttpRequest { id: "api.http" }.execute(&ctx(json!({"url": u})), Envelope::new("e", json!(null))).await.unwrap_err();
+        assert_eq!((e.code.as_str(), e.retryable), ("UPSTREAM_ERROR", true));
+    }
+    #[tokio::test] async fn client_error_is_not_retryable() {
+        let u = serve("404 Not Found", "text/plain", "nope").await;
+        let e = HttpRequest { id: "api.http" }.execute(&ctx(json!({"url": u})), Envelope::new("e", json!(null))).await.unwrap_err();
+        assert_eq!((e.code.as_str(), e.retryable), ("HTTP_ERROR", false));
+    }
+    #[tokio::test] async fn connect_error_is_retryable() {
+        let e = HttpRequest { id: "api.http" }.execute(&ctx(json!({"url": "http://127.0.0.1:1/", "timeout_ms": 500})), Envelope::new("e", json!(null))).await.unwrap_err();
+        assert!(e.retryable);
+    }
+    #[tokio::test] async fn rejects_non_http_scheme() {
+        let e = HttpRequest { id: "api.http" }.execute(&ctx(json!({"url": "file:///etc/passwd"})), Envelope::new("e", json!(null))).await.unwrap_err();
+        assert_eq!(e.code, "CONFIG_ERROR");
+    }
+}

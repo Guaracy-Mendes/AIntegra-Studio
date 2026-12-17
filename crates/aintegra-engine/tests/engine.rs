@@ -1,0 +1,225 @@
+use aintegra_agent_sdk::{Agent, AgentCtx, AgentDescriptor};
+use aintegra_core::{AgentError, Envelope, EventKind};
+use aintegra_engine::*;
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::sync::{atomic::{AtomicU32, Ordering}, Arc};
+
+struct Flaky(Arc<AtomicU32>);
+#[async_trait]
+impl Agent for Flaky {
+    fn descriptor(&self) -> AgentDescriptor { AgentDescriptor::new("test.flaky", "Flaky", "Test", "fails n times") }
+    async fn execute(&self, ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        let fail = ctx.config.get("fail_times").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        if n <= fail { return Err(AgentError::new("UPSTREAM_ERROR", "boom").retryable()); }
+        Ok(input.with_body(json!({"attempts": n})))
+    }
+}
+struct Hard;
+#[async_trait]
+impl Agent for Hard {
+    fn descriptor(&self) -> AgentDescriptor { AgentDescriptor::new("test.fail", "Fail", "Test", "always fails") }
+    async fn execute(&self, ctx: &AgentCtx, _i: Envelope) -> Result<Envelope, AgentError> {
+        ctx.info(format!("about to fail with {}", ctx.cfg_str_or("token", "-")));
+        Err(AgentError::new("HARD", "nope"))
+    }
+}
+struct Hang;
+#[async_trait]
+impl Agent for Hang {
+    fn descriptor(&self) -> AgentDescriptor { AgentDescriptor::new("test.hang", "Hang", "Test", "never returns") }
+    async fn execute(&self, _c: &AgentCtx, i: Envelope) -> Result<Envelope, AgentError> { tokio::time::sleep(std::time::Duration::from_secs(60)).await; Ok(i) }
+}
+
+fn engine() -> (Engine, Arc<AtomicU32>) {
+    let mut r = aintegra_agents::default_registry();
+    let c = Arc::new(AtomicU32::new(0));
+    r.register(Flaky(c.clone())).register(Hard).register(Hang);
+    (Engine::new(Arc::new(r), Arc::new(aintegra_script::QuickJs::default())), c)
+}
+fn wf(v: Value) -> Workflow { serde_json::from_value(v).unwrap() }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linear_flow_maps_properties_and_responds() {
+    let (e, _) = engine();
+    let w = wf(json!({"name":"t","properties":{"greeting":"hi"},"nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"m","type":"data.map","config":{"mapping":{"msg":"${prop.greeting} ${body.name}"}},"mapToProperties":{"msg":"$.body.msg"}},
+        {"id":"r","type":"flow.respond","config":{"status":201,"body":{"echo":"${prop.msg}","t":"${task.m.output.msg}"}}}],
+        "edges":[["t","m"],["m","r"]]}));
+    let o = e.run(RunRequest::new(w, json!({"name":"Ana"}))).await;
+    assert_eq!(o.status, ExecStatus::Succeeded, "{:?}", o.error);
+    assert_eq!(o.output, json!({"echo":"hi Ana","t":"hi Ana"}));
+    assert_eq!(o.http.unwrap()["status"], 201);
+    let tasks = e.store.tasks(&o.execution_id);
+    assert_eq!(tasks.len(), 3);
+    assert!(tasks.iter().all(|t| t.status == TaskStatus::Succeeded));
+    // events are ordered with consecutive seq and finish with execution.finished
+    let evs = e.hub.events(&o.execution_id);
+    assert!(evs.windows(2).all(|p| p[1].seq == p[0].seq + 1));
+    assert_eq!(evs.first().unwrap().kind, EventKind::ExecutionStarted);
+    assert_eq!(evs.last().unwrap().kind, EventKind::ExecutionFinished);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decision_takes_labelled_branch() {
+    let (e, _) = engine();
+    let mk = |body| wf(json!({"nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"d","type":"flow.decision","config":{"condition":"${body.n}"}},
+        {"id":"a","type":"flow.respond","config":{"body":"big"}},
+        {"id":"b","type":"flow.respond","config":{"body":"small"}}],
+        "edges":[["t","d"],["d","a","true"],["d","b","false"]]})).clone_with(body);
+    trait W { fn clone_with(self, b: Value) -> (Workflow, Value); }
+    impl W for Workflow { fn clone_with(self, b: Value) -> (Workflow, Value) { (self, b) } }
+    let (w, b) = mk(json!({"n": true}));
+    assert_eq!(e.run(RunRequest::new(w, b)).await.output, json!("big"));
+    let (w, b) = mk(json!({"n": false}));
+    assert_eq!(e.run(RunRequest::new(w, b)).await.output, json!("small"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loop_runs_children_per_item() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"l","type":"flow.loop","config":{"items":"${body.items}"},"children":["x"]},
+        {"id":"x","type":"data.map","config":{"mapping":{"sku":"${item.sku}","i":"${item.sku}"}}}],
+        "edges":[["t","l"]]}));
+    let o = e.run(RunRequest::new(w, json!({"items":[{"sku":"a"},{"sku":"b"},{"sku":"c"}]}))).await;
+    assert_eq!(o.status, ExecStatus::Succeeded, "{:?}", o.error);
+    let tasks = e.store.tasks(&o.execution_id);
+    let it: Vec<_> = tasks.iter().filter(|t| t.node_id == "x").map(|t| t.iteration).collect();
+    assert_eq!(it, vec![Some(0), Some(1), Some(2)]);
+    let lp = tasks.iter().find(|t| t.node_id == "l").unwrap();
+    assert!(tasks.iter().filter(|t| t.node_id == "x").all(|t| t.parent_id.as_deref() == Some(lp.id.as_str())));
+    assert_eq!(lp.output.as_ref().unwrap().as_array().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn loop_guard_rejects_too_many_items() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"l","type":"flow.loop","config":{"items":[1,2,3],"max_iterations":2},"children":["x"]},{"id":"x","type":"data.map","config":{}}]}));
+    let o = e.run(RunRequest::new(w, json!(null))).await;
+    assert_eq!(o.error.unwrap().code, "LOOP_LIMIT");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn try_catch_finally() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"tr","type":"flow.try","children":["bad","onerr","fin"]},
+        {"id":"bad","type":"test.fail"},
+        {"id":"onerr","type":"data.map","lane":"catch","config":{"mapping":{"caught":"${body.error.code}"}}},
+        {"id":"fin","type":"data.setprop","lane":"finally","config":{"name":"cleaned","value":true}},
+        {"id":"r","type":"flow.respond","config":{"body":{"c":"${body.caught}","cleaned":"${prop.cleaned}"}}}],
+        "edges":[["t","tr"],["tr","r"]]}));
+    let o = e.run(RunRequest::new(w, json!({}))).await;
+    assert_eq!(o.status, ExecStatus::Succeeded, "{:?}", o.error);
+    assert_eq!(o.output, json!({"c":"HARD","cleaned":true}));
+    let tasks = e.store.tasks(&o.execution_id);
+    assert_eq!(tasks.iter().find(|t| t.node_id == "bad").unwrap().status, TaskStatus::Failed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn try_without_catch_propagates_after_finally() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[
+        {"id":"tr","type":"flow.try","children":["bad","fin"]},
+        {"id":"bad","type":"test.fail"},
+        {"id":"fin","type":"data.setprop","lane":"finally","config":{"name":"x","value":1}}]}));
+    let o = e.run(RunRequest::new(w, json!({}))).await;
+    assert_eq!(o.status, ExecStatus::Failed);
+    assert_eq!(o.error.unwrap().code, "HARD");
+    assert!(e.store.tasks(&o.execution_id).iter().any(|t| t.node_id == "fin"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_recovers_from_retryable_errors_only() {
+    let (e, c) = engine();
+    let w = wf(json!({"nodes":[{"id":"f","type":"test.flaky","config":{"fail_times":2},"retry":{"max_attempts":3,"backoff_ms":1}}]}));
+    let o = e.run(RunRequest::new(w, json!({}))).await;
+    assert_eq!(o.status, ExecStatus::Succeeded, "{:?}", o.error);
+    assert_eq!(c.load(Ordering::SeqCst), 3);
+    assert_eq!(e.store.tasks(&o.execution_id)[0].attempt, 3);
+    assert!(e.hub.events(&o.execution_id).iter().filter(|x| x.kind == EventKind::TaskRetry).count() == 2);
+    // non-retryable errors do not retry
+    let w = wf(json!({"nodes":[{"id":"h","type":"test.fail","retry":{"max_attempts":5}}]}));
+    let o = e.run(RunRequest::new(w, json!({}))).await;
+    assert_eq!(e.store.tasks(&o.execution_id)[0].attempt, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_fails_task() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"h","type":"test.hang","timeout_ms":50}]}));
+    let o = e.run(RunRequest::new(w, json!({}))).await;
+    assert_eq!(o.error.unwrap().code, "TIMEOUT");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mocks_replace_execution_only_when_enabled() {
+    let (e, c) = engine();
+    let w = wf(json!({"nodes":[{"id":"f","type":"test.flaky","mock":{"enabled":true,"data":{"mocked":true}}}]}));
+    let o = e.run(RunRequest::new(w.clone(), json!({}))).await;
+    assert_eq!(o.output, json!({"attempts":1}));
+    let mut r = RunRequest::new(w, json!({}));
+    r.use_mocks = true;
+    let before = c.load(Ordering::SeqCst);
+    let o = e.run(r).await;
+    assert_eq!(o.output, json!({"mocked":true}));
+    assert_eq!(c.load(Ordering::SeqCst), before);
+    assert!(e.store.tasks(&o.execution_id)[0].is_mock);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_are_masked_in_events_and_store() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"h","type":"test.fail","config":{"token":"${secret.api}"}}]}));
+    let mut r = RunRequest::new(w, json!({"note":"s3cr3t-value leaked?"}));
+    r.secrets.insert("api".into(), "s3cr3t-value".into());
+    let o = e.run(r).await;
+    let all = serde_json::to_string(&(e.hub.events(&o.execution_id), e.store.tasks(&o.execution_id), e.store.get_exec(&o.execution_id))).unwrap();
+    assert!(!all.contains("s3cr3t-value"), "secret leaked: {all}");
+    assert!(all.contains("••••••"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_runs_branches() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[
+        {"id":"p","type":"flow.parallel","children":["a","b"]},
+        {"id":"a","type":"mock.source","config":{"data":1}},
+        {"id":"b","type":"mock.source","config":{"data":2}}]}));
+    let o = e.run(RunRequest::new(w, json!({}))).await;
+    assert_eq!(e.store.tasks(&o.execution_id).iter().find(|t| t.node_id == "p").unwrap().output, Some(json!([1, 2])));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_stops_running_execution() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"h","type":"test.hang","timeout_ms":30000}]}));
+    let s = e.start(RunRequest::new(w, json!({})));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(e.cancel(&s.execution_id));
+    let o = s.handle.await.unwrap();
+    assert_eq!(o.status, ExecStatus::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inline_script_expressions_resolve() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"m","type":"data.map","config":{"mapping":{"total":"{{ body.a + body.b }}"}}}]}));
+    let o = e.run(RunRequest::new(w, json!({"a":2,"b":3}))).await;
+    assert_eq!(o.status, ExecStatus::Succeeded, "{:?}", o.error);
+    assert_eq!(o.output, json!({"total":5}));
+}
+
+#[test]
+fn validate_reports_unknown_agent() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[{"id":"x","type":"nope.nothing"}]}));
+    assert!(w.validate(&e.registry).iter().any(|i| i.level == "error" && i.message.contains("nope.nothing")));
+}

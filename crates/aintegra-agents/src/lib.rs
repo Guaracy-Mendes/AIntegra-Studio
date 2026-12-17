@@ -1,0 +1,31 @@
+//! Native Rust agents (format, data, http, flow, ai) and the default registry.
+pub mod ai;
+pub mod data;
+pub mod flow;
+pub mod format;
+pub mod http;
+pub mod planned;
+
+use aintegra_agent_sdk::Registry;
+
+pub fn default_registry() -> Registry {
+    let mut r = Registry::new();
+    format::register(&mut r);
+    data::register(&mut r);
+    http::register(&mut r);
+    flow::register(&mut r);
+    ai::register(&mut r);
+    planned::declare_all(&mut r);
+    r
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use aintegra_agent_sdk::{AgentCtx, NullSink};
+    use aintegra_script::QuickJs;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    pub fn ctx(config: Value) -> AgentCtx {
+        AgentCtx { task_id: "t".into(), attempt: 1, config, vars: json!({}), props: json!({}), scope: json!({}), log: Arc::new(NullSink), script: Arc::new(QuickJs::default()) }
+    }
+}

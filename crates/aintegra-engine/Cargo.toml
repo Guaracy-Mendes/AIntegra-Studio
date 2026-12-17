@@ -1,0 +1,21 @@
+[package]
+name = "aintegra-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = "0.1.92"
+chrono = { version = "0.4.46", features = ["serde"] }
+futures = "0.3.34"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+aintegra-core = { path = "../aintegra-core" }
+aintegra-agent-sdk = { path = "../aintegra-agent-sdk" }
+aintegra-script = { path = "../aintegra-script" }
+aintegra-agents = { path = "../aintegra-agents" }
+indexmap = "2.15.0"

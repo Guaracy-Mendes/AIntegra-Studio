@@ -1,0 +1,31 @@
+# AIntegra
+
+Agentic integration platform (iPaaS). Every workflow task is an agent exchanging a canonical JSON envelope.
+
+- `docs/PRD.md`, `docs/IMPLEMENTATION_PLAN.md` — product and plan
+- `mockup/index.html` — offline clickable UI mockup (open directly in a browser)
+- `crates/` — Rust workspace
+  - `aintegra-core` envelope, errors, events, masking, `${}` expressions
+  - `aintegra-agent-sdk` agent trait + registry
+  - `aintegra-script` QuickJS sandbox
+  - `aintegra-agents` format / data / http / flow / ai agents (more connectors declared, not yet implemented)
+  - `aintegra-engine` graph executor: decision, loop, try/catch/finally, parallel, retry, timeout, mocks, cancel, ordered events
+  - `aintegra-api` axum REST + SSE + webhook ingress
+- `schemas/` generated JSON Schemas / agent catalog; `db/migrations/` Postgres schema (not wired yet — stores are in-memory)
+
+## Run
+
+    cargo test --workspace
+    AINTEGRA_ADDR=127.0.0.1:8080 cargo run -p aintegra-api
+
+Quick try:
+
+    curl -XPOST localhost:8080/v1/workflows -H 'content-type: application/json' -d '{"name":"hello","nodes":[
+      {"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"mapping":{"hi":"${body.name}"}}}],"edges":[["t","m"]]}'
+    curl -XPOST localhost:8080/v1/workflows/<id>/run -H 'content-type: application/json' -d '{"body":{"name":"Ana"}}'
+    curl -N localhost:8080/v1/executions/<exec_id>/stream
+
+## Status
+
+Phase 1 walking skeleton: engine, agents, API and tests are green; persistence (Postgres), catalog/OpenAPI import,
+Camel deployment and the React frontend are next (see the plan).

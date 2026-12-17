@@ -1,0 +1,33 @@
+[package]
+name = "aintegra-api"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+async-stream = "0.3.6"
+axum = "0.8.9"
+chrono = "0.4.46"
+futures = "0.3.34"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-stream = "0.1.19"
+tower-http = { version = "0.7.1", features = ["cors", "trace", "fs"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+aintegra-core = { path = "../aintegra-core" }
+aintegra-agent-sdk = { path = "../aintegra-agent-sdk" }
+aintegra-engine = { path = "../aintegra-engine" }
+aintegra-agents = { path = "../aintegra-agents" }
+aintegra-script = { path = "../aintegra-script" }
+sha2 = "0.11.3"
+hex = "0.4.3"
+tower = { version = "0.5.3", features = ["util"] }
+schemars = "1.2.3"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+reqwest = { version = "0.13.5", features = ["rustls"] }
