@@ -323,12 +323,18 @@ async fn reveal_var(State(s): State<AppState>, Path(id): Path<String>) -> R {
 }
 
 /// (vars, globals, secrets) visible to a workflow.
-pub(crate) fn variables_for(s: &AppState, wf_id: &str) -> (Value, Value, HashMap<String, String>) {
+pub(crate) fn variables_for(s: &AppState, wf_id: &str) -> (Value, Value, HashMap<String, String>) { variables_for_env(s, wf_id, "") }
+
+/// Same, plus the variables scoped to the environment (`env:prod`), which override globals of the same name.
+pub(crate) fn variables_for_env(s: &AppState, wf_id: &str, env: &str) -> (Value, Value, HashMap<String, String>) {
     let g = s.db.inner.read().unwrap();
     let (mut vars, mut globals, mut secrets) = (Map::new(), Map::new(), HashMap::new());
-    for v in &g.variables {
+    let env_scope = format!("env:{env}");
+    // globals and workflow-local first, then the environment layer on top
+    for v in g.variables.iter().filter(|v| v.scope != env_scope).chain(g.variables.iter().filter(|v| !env.is_empty() && v.scope == env_scope)) {
         let local = v.scope == wf_id;
-        if !(local || v.scope == "global") { continue; }
+        if !(local || v.scope == "global" || (!env.is_empty() && v.scope == env_scope)) { continue; }
+        if v.scope == env_scope { globals.remove(&v.name); secrets.remove(&v.name); }
         if v.secure { secrets.insert(v.name.clone(), v.value.as_str().map(String::from).unwrap_or_else(|| v.value.to_string())); }
         else if local { vars.insert(v.name.clone(), v.value.clone()); }
         else { globals.insert(v.name.clone(), v.value.clone()); }
@@ -359,7 +365,7 @@ fn load_doc(s: &AppState, id: &str, version: Option<u32>) -> Result<(Value, u32)
 pub(crate) fn request(s: &AppState, id: &str, doc: &Value, version: u32, env: &str, trigger: &str, body: Value, headers: Map<String, Value>, mocks: bool) -> Result<RunRequest, ApiError> {
     let mut wf = parse_wf(doc)?;
     if wf.name.is_empty() { wf.name = id.into(); }
-    let (vars, globals, secrets) = variables_for(s, id);
+    let (vars, globals, secrets) = variables_for_env(s, id, env);
     let mut r = RunRequest::new(wf, body);
     r.version = version; r.env = env.into(); r.trigger = trigger.into(); r.headers = headers; r.use_mocks = mocks;
     r.vars = vars; r.globals = globals; r.secrets = secrets;
@@ -420,7 +426,7 @@ async fn ingress(State(s): State<AppState>, method: Method, Path(path): Path<Str
     // optional trigger authentication: `secret` (literal or `${secret.name}`) via header or HMAC signature
     let cfg_secret = serde_json::from_value::<Workflow>(doc.clone()).ok().and_then(|w| w.trigger().and_then(|t| t.config.get("secret").and_then(|v| v.as_str()).map(String::from))).filter(|x| !x.is_empty());
     if let Some(raw) = cfg_secret {
-        let (vars, globals, secrets) = variables_for(&s, &dep.workflow_id);
+        let (vars, globals, secrets) = variables_for_env(&s, &dep.workflow_id, &dep.env);
         let ctx = aintegra_core::expr::ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
         let resolved = aintegra_core::expr::Interp::new(&ctx).resolve_str(&raw, &mut Default::default()).ok().and_then(|v| v.as_str().map(String::from));
         match resolved {

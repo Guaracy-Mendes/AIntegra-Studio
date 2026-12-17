@@ -29,14 +29,14 @@ export function Variables() {
       load()
     } catch (e: any) { setErr('Import failed: ' + e.message) }
   }
-  const scopeName = (s: string) => s === 'global' ? 'Global' : wfs.find(w => w.id === s)?.name ?? s
+  const scopeName = (s: string) => s === 'global' ? 'Global' : s.startsWith('env:') ? 'Environment: ' + s.slice(4) : wfs.find(w => w.id === s)?.name ?? s
   return (
     <section className="page">
       <h1>Variables</h1>
-      <p className="muted">Global and workflow-local values. Reference them as <code>{'${global.name}'}</code>, <code>{'${var.name}'}</code> or <code>{'${secret.name}'}</code>. Secure values are masked everywhere and encrypted at rest.</p>
+      <p className="muted">Global, per-environment and workflow-local values. An environment value overrides the global one of the same name when a deployment runs in that environment. Reference them as <code>{'${global.name}'}</code>, <code>{'${var.name}'}</code> or <code>{'${secret.name}'}</code>. Secure values are masked everywhere and encrypted at rest.</p>
       <div className="card form">
         <input placeholder="name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} />
-        <select value={f.scope} onChange={e => setF({ ...f, scope: e.target.value })}><option value="global">Global</option>{wfs.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}</select>
+        <select value={f.scope} onChange={e => setF({ ...f, scope: e.target.value })}><option value="global">Global</option><option value="env:dev">Environment: dev</option><option value="env:test">Environment: test</option><option value="env:prod">Environment: prod</option>{wfs.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}</select>
         <input placeholder={f.secure ? 'secret value' : 'value (text or JSON)'} type={f.secure ? 'password' : 'text'} value={f.value} onChange={e => setF({ ...f, value: e.target.value })} />
         <label className="chk"><input type="checkbox" checked={f.secure} onChange={e => setF({ ...f, secure: e.target.checked })} /> Secure</label>
         <button className="primary" onClick={add} disabled={!f.name.trim()}>Add variable</button>

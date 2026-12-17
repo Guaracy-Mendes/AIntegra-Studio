@@ -89,7 +89,7 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
 /// Drain the queue: each message starts one execution (acked on receipt, so delivery is at-most-once).
 async fn poll_queue(state: AppState, cfg: serde_json::Value, wf_id: String, doc: serde_json::Value, version: u32, env: String) {
     use aintegra_core::expr::{ExprCtx, Interp, Report};
-    let (vars, globals, secrets) = crate::variables_for(&state, &wf_id);
+    let (vars, globals, secrets) = crate::variables_for_env(&state, &wf_id, &env);
     let ctx = ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
     let (mut rep, i) = (Report::default(), Interp::new(&ctx));
     let (Ok(url), Ok(queue)) = (i.resolve_str(cfg["url"].as_str().unwrap_or(""), &mut rep), i.resolve_str(cfg["queue"].as_str().unwrap_or(""), &mut rep)) else { tracing::error!("trigger.rabbit for {wf_id}: cannot resolve url/queue"); return };
@@ -113,7 +113,7 @@ static DB_CURSORS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, serde_js
 /// With `from: now` the first poll only records the current high-water mark and skips the existing rows.
 async fn poll_db(state: AppState, cfg: serde_json::Value, wf_id: String, doc: serde_json::Value, version: u32, env: String, dep_id: String) {
     use aintegra_core::expr::{ExprCtx, Interp, Report};
-    let (vars, globals, secrets) = crate::variables_for(&state, &wf_id);
+    let (vars, globals, secrets) = crate::variables_for_env(&state, &wf_id, &env);
     let ctx = ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
     let (mut rep, i) = (Report::default(), Interp::new(&ctx));
     let url = i.resolve_str(cfg["url"].as_str().unwrap_or(""), &mut rep).ok().and_then(|v| v.as_str().map(String::from));

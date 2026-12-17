@@ -524,3 +524,19 @@ async fn db_trigger_runs_once_per_new_row() {
     assert_eq!(ex["items"].as_array().unwrap().len(), 3, "{ex}");
     sql("DROP TABLE trig_orders").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn environment_variables_override_globals() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    for (scope, v) in [("global", "dev-host"), ("env:prod", "prod-host")] { jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"id":"","name":"host","scope":scope,"secure":false,"value":v})).await; }
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"envs","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.webhook","config":{"path":"/envs","method":"POST"}},{"id":"r","type":"flow.respond","config":{"status":200,"body":{"host":"${global.host}"}}}],"edges":[["t","r"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    let (_, manual) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"body":{}})).await;
+    assert_eq!(manual["output"]["host"], "dev-host", "{manual}"); // manual runs use env dev: no env layer, the global applies
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"prod"})).await;
+    let r = c.post(format!("{base}/hooks/envs")).body("{}").send().await.unwrap().text().await.unwrap();
+    assert!(r.contains("prod-host"), "{r}");
+}
