@@ -430,3 +430,25 @@ async fn rerun_repeats_an_execution_with_its_input() {
     assert_eq!(second["input"], json!({"n": 7}), "{second}");
     assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/executions/nope/rerun"), json!({})).await.0, 404);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_executions_post_alerts_to_the_workflow_webhook() {
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let g2 = got.clone();
+    let hook = serve(axum::Router::new().route("/alert", axum::routing::post(move |axum::Json(b): axum::Json<Value>| { let g = g2.clone(); async move { g.lock().unwrap().push(b); } }))).await;
+    let st = AppState::new();
+    aintegra_api::alerts::spawn(st.clone(), None);
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"Fragile","mode":"sync","properties":{"alert_webhook": format!("{hook}/alert")},
+        "nodes":[{"id":"t","type":"trigger.manual"},{"id":"h","type":"http.request","config":{"url":"http://127.0.0.1:1/x"}}],"edges":[["t","h"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"body":{}})).await;
+    let ok = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"Fine","nodes":[{"id":"t","type":"trigger.manual"}]})).await.1;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{}/run", ok["summary"]["id"].as_str().unwrap()), json!({"body":{}})).await;
+    for _ in 0..40 { if !got.lock().unwrap().is_empty() { break; } tokio::time::sleep(std::time::Duration::from_millis(50)).await; }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let a = got.lock().unwrap().clone();
+    assert_eq!(a.len(), 1, "only the failing run alerts: {a:?}");
+    assert!(a[0]["text"].as_str().unwrap().contains("\"Fragile\"") && a[0]["text"].as_str().unwrap().contains("failed"), "{a:?}");
+}

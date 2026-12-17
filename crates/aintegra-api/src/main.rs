@@ -33,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("DATABASE_URL not set: running in memory, data is lost on restart");
     }
     aintegra_api::scheduler::spawn(state.clone());
+    aintegra_api::alerts::spawn(state.clone(), std::env::var("AINTEGRA_ALERT_WEBHOOK").ok().filter(|v| !v.is_empty()));
     if let Some(ep) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|v| !v.is_empty()) { tracing::info!("exporting traces to {ep}"); aintegra_api::otel::spawn(state.clone(), ep); }
     // retention: finished executions older than AINTEGRA_RETENTION_DAYS (default 30; 0 = keep forever)
     let days: u64 = std::env::var("AINTEGRA_RETENTION_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
