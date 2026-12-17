@@ -19,3 +19,5 @@ aintegra-agent-sdk = { path = "../aintegra-agent-sdk" }
 aintegra-script = { path = "../aintegra-script" }
 aintegra-agents = { path = "../aintegra-agents" }
 indexmap = "2.15.0"
+jsonschema = "0.66"
+aintegra-catalog = { version = "0.1.0", path = "../aintegra-catalog" }

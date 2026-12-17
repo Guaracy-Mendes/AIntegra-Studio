@@ -297,6 +297,7 @@ impl Engine {
             };
             ev(Level::Debug, EventKind::TaskInput, json!({"config": in_v["config"], "input": in_v["body"]}));
             self.store.update_task(&st.exec_id, &run_id, |t| t.input = Some(in_v));
+            if let Some(sc) = &node.input_schema { check_schema("INPUT_SCHEMA", sc, &env.body, &node.id)?; }
 
             match node.type_id.as_str() {
                 "flow.decision" => {
@@ -312,7 +313,9 @@ impl Engine {
                     if st.use_mocks && node.mock.as_ref().map(|m| m.enabled).unwrap_or(false) {
                         is_mock = true;
                         ev(Level::Info, EventKind::TaskLog, json!({"message": "mock data used (task not executed)"}));
-                        return Ok(env.with_body(node.mock.as_ref().unwrap().data.clone()));
+                        let m = node.mock.as_ref().unwrap();
+                        let data = match (&m.data, &node.output_schema) { (Value::Null, Some(sc)) => aintegra_catalog::mock_from_schema(sc), (Value::Object(o), Some(sc)) if o.is_empty() => aintegra_catalog::mock_from_schema(sc), (d, _) => d.clone() };
+                        return Ok(env.with_body(data));
                     }
                     let agent = self.registry.get(&node.type_id).ok_or_else(|| shape("AGENT_UNAVAILABLE", format!("agent type `{}` is not available", node.type_id), &node.id))?;
                     let policy = node.retry.clone();
@@ -350,6 +353,10 @@ impl Engine {
             }
         }.await;
 
+        let result = match (result, &node.output_schema) {
+            (Ok(o), Some(sc)) => check_schema("OUTPUT_SCHEMA", sc, &o.body, &node.id).map(|_| o),
+            (r, _) => r,
+        };
         let dur = t0.elapsed().as_millis() as u64;
         match result {
             Ok(mut out) => {
@@ -463,6 +470,12 @@ impl Engine {
         for r in results { match r { Ok(e) => bodies.push(e.body), Err(e) => { if first_err.is_none() { first_err = Some(e); } } } }
         match first_err { Some(e) => Err(e), None => Ok(env.with_body(Value::Array(bodies))) }
     }
+}
+
+fn check_schema(code: &str, schema: &Value, v: &Value, task: &str) -> Result<(), ErrorShape> {
+    let validator = jsonschema::validator_for(schema).map_err(|e| shape("CONFIG_ERROR", format!("invalid schema: {e}"), task))?;
+    let errs: Vec<String> = validator.iter_errors(v).map(|e| format!("{}: {}", e.instance_path(), e)).collect();
+    if errs.is_empty() { Ok(()) } else { Err(AgentError::new(code, format!("{} violation(s): {}", errs.len(), errs.iter().take(3).cloned().collect::<Vec<_>>().join("; "))).with_details(json!({"errors": errs})).into_shape(Some(task.to_string()))) }
 }
 
 fn mapped_names(m: &Map<String, Value>) -> Vec<String> { m.keys().cloned().collect() }

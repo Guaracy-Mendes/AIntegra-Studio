@@ -67,6 +67,7 @@ pub fn app(state: AppState) -> Router {
         .route("/healthz", get(|| async { Json(json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})) }))
         .route("/metrics", get(metrics))
         .route("/v1/agents", get(agents))
+        .route("/v1/schemas/mock", post(|Json(sc): Json<Value>| async move { Json(json!({"mock": aintegra_catalog::mock_from_schema(&sc)})) }))
         .route("/v1/schemas/envelope", get(|| async { Json(serde_json::to_value(schemars::schema_for!(Envelope)).unwrap()) }))
         .route("/v1/workflows", get(list_workflows).post(create_workflow))
         .route("/v1/workflows/{id}", get(get_workflow).put(update_workflow).delete(delete_workflow))

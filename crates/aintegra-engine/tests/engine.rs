@@ -323,3 +323,26 @@ async fn retention_purges_old_finished_executions_only() {
     assert!(e.store.get_exec(&old).is_none() && e.store.tasks(&old).is_empty() && e.hub.events(&old).is_empty());
     assert!(e.store.get_exec(&fresh).is_some());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schemas_validate_input_and_output_and_drive_mocks() {
+    let (e, _) = engine();
+    let out_schema = json!({"type":"object","required":["id"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}});
+    // output violating its schema fails the task
+    let w = wf(json!({"nodes":[{"id":"m","type":"data.map","config":{"mapping":{"id":"not-a-number"}},"output_schema":out_schema}]}));
+    let o = e.run(RunRequest::new(w, json!({}))).await;
+    let err = o.error.unwrap();
+    assert_eq!(err.code, "OUTPUT_SCHEMA");
+    assert!(err.message.contains("id"), "{}", err.message);
+    // input schema
+    let w = wf(json!({"nodes":[{"id":"m","type":"data.map","config":{"mapping":{"x":1}},"input_schema":{"type":"object","required":["sku"]}}]}));
+    assert_eq!(e.run(RunRequest::new(w.clone(), json!({}))).await.error.unwrap().code, "INPUT_SCHEMA");
+    let ok = e.run(RunRequest::new(w, json!({"sku": "A"}))).await; assert_eq!(ok.status, ExecStatus::Succeeded, "{:?}", ok.error);
+    // an empty mock is generated from the output schema
+    let w = wf(json!({"nodes":[{"id":"f","type":"test.flaky","mock":{"enabled":true,"data":{}},"output_schema":out_schema}]}));
+    let mut r = RunRequest::new(w, json!({})); r.use_mocks = true;
+    assert_eq!(e.run(r).await.output, json!({"id": 1, "name": "string"}));
+    // invalid schemas are caught by validation
+    let w = wf(json!({"nodes":[{"id":"x","type":"data.map","output_schema":{"type":"nonsense"}}]}));
+    assert!(w.validate(&e.registry).iter().any(|i| i.message.contains("output_schema")));
+}

@@ -39,6 +39,9 @@ pub struct Node {
     #[serde(default)] pub retry: Option<RetryPolicy>,
     #[serde(default)] pub timeout_ms: Option<u64>,
     #[serde(default)] pub mock: Option<MockCfg>,
+    /// Optional JSON Schemas: when present, the task input / output is validated against them.
+    #[serde(default)] pub input_schema: Option<Value>,
+    #[serde(default)] pub output_schema: Option<Value>,
     /// property name → `$.body.x` path or `${…}` expression evaluated on the task output.
     #[serde(default, rename = "mapToProperties")] pub map_to_properties: Map<String, Value>,
     /// Layout position and anything else the designer wants to keep (ignored by the engine).
@@ -125,6 +128,9 @@ impl Workflow {
             if !seen.insert(&n.id) { out.push(issue("error", Some(&n.id), "duplicate node id".into())); }
             let known = CONTROL_TYPES.contains(&n.type_id.as_str()) || reg.get(&n.type_id).is_some();
             if !known { out.push(issue("error", Some(&n.id), format!("agent type `{}` is not available (not implemented)", n.type_id))); }
+            for (k, sc) in [("input_schema", &n.input_schema), ("output_schema", &n.output_schema)] {
+                if let Some(sc) = sc { if let Err(e) = jsonschema::validator_for(sc) { out.push(issue("error", Some(&n.id), format!("{k} is not a valid JSON Schema: {e}"))); } }
+            }
             if let Some(a) = reg.get(&n.type_id) { if let Err(es) = a.validate(&n.config) { for e in es { out.push(issue("error", Some(&n.id), e)); } } }
             for c in &n.children { if self.node(c).is_none() { out.push(issue("error", Some(&n.id), format!("child `{c}` does not exist"))); } }
             if matches!(n.type_id.as_str(), "flow.loop" | "flow.try") && n.children.is_empty() { out.push(issue("warning", Some(&n.id), "container has no children".into())); }

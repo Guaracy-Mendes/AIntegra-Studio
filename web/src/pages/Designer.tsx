@@ -6,6 +6,17 @@ import { go } from '../App'
 
 const CodeEditor = lazy(() => import('../editor/CodeEditor'))
 const CODE_FIELDS: Record<string, string> = { script: 'javascript', condition: 'javascript', query: 'sql', expression: 'plaintext', goal: 'plaintext', system: 'plaintext' }
+/** Infer a JSON Schema (draft 2020-12 subset) from a sample value; objects list every key as required. */
+export function inferSchema(v: Json): Json {
+  if (v === null) return { type: 'null' }
+  if (Array.isArray(v)) return { type: 'array', items: v.length ? inferSchema(v[0]) : {} }
+  switch (typeof v) {
+    case 'string': return { type: 'string' }
+    case 'boolean': return { type: 'boolean' }
+    case 'number': return { type: Number.isInteger(v) ? 'integer' : 'number' }
+    default: return { type: 'object', required: Object.keys(v), properties: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, inferSchema(x)])) }
+  }
+}
 const CONTAINERS = ['flow.loop', 'flow.try', 'flow.parallel']
 const catColor: Record<string, string> = { Triggers: '#2f9e44', 'Flow control': '#7048e8', Data: '#1971c2', 'API calls': '#e8590c', 'AI & Agents': '#c2255c', Connectors: '#0c8599', 'Mock & Test': '#868e96' }
 
@@ -214,6 +225,12 @@ function ConfigWindow({ node, agent, containers, onChange, onParent, onDelete, o
         <JsonField label="Configuration" hint={props ? `(${props}) — use \${prop.x}, \${secret.x}, \${body.x}` : ''} value={d.config} rows={9} onValid={v => onChange(x => ({ ...x, config: v }))} />
         {codeKeys.length > 0 && <div className="row">{codeKeys.map(k => <button key={k} onClick={() => setEditing(k)}>Edit {k}…</button>)}</div>}
         <JsonField label="Map output to properties" hint='{"name": "$.body.field"}' value={d.mapToProperties ?? {}} rows={3} onValid={v => onChange(x => { const { mapToProperties, ...r } = x; return Object.keys(v).length ? { ...r, mapToProperties: v } : r })} />
+        <details className="schemas"><summary>Schemas &amp; mock data{d.input_schema || d.output_schema ? ' •' : ''}</summary>
+          <SchemaField label="Input schema" value={d.input_schema} onChange={v => onChange(x => { const { input_schema, ...r } = x; return v ? { ...r, input_schema: v } : r })} />
+          <SchemaField label="Output schema" value={d.output_schema} onChange={v => onChange(x => { const { output_schema, ...r } = x; return v ? { ...r, output_schema: v } : r })} />
+          {d.output_schema && <div className="row"><button onClick={async () => { const r = await api.post('/v1/schemas/mock', d.output_schema); onChange(x => ({ ...x, mock: { ...x.mock, enabled: true, data: r.mock } })) }}>Fill mock from output schema</button></div>}
+          <p className="muted">When a schema is set, the task fails with INPUT_SCHEMA / OUTPUT_SCHEMA if the data does not match.</p>
+        </details>
         <div className="grid2">
           <label className="fld">Retry attempts<input type="number" min={1} value={d.retry?.max_attempts ?? 1} onChange={e => onChange(x => ({ ...x, retry: { backoff_ms: 500, ...x.retry, max_attempts: +e.target.value } }))} /></label>
           <label className="fld">Timeout (ms)<input type="number" value={d.timeout_ms ?? ''} placeholder="60000" onChange={e => onChange(x => ({ ...x, timeout_ms: e.target.value ? +e.target.value : undefined }))} /></label>
@@ -231,6 +248,19 @@ function ConfigWindow({ node, agent, containers, onChange, onParent, onDelete, o
     {editing && <EditorWindow title={`${d.label || d.id} — ${editing}`} language={CODE_FIELDS[editing]} value={String(d.config?.[editing] ?? '')}
       onChange={v => onChange(x => ({ ...x, config: { ...x.config, [editing]: v } }))} onClose={() => setEditing(null)} />}
     </>
+  )
+}
+
+function SchemaField({ label, value, onChange }: { label: string; value: Json; onChange: (v: Json | undefined) => void }) {
+  const [rev, setRev] = useState(0) // remount the text field after the schema is replaced from a sample
+  return (
+    <div>
+      <JsonField key={rev} label={label} value={value ?? {}} rows={5} onValid={v => onChange(v && Object.keys(v).length ? v : undefined)} />
+      <div className="row"><button onClick={() => {
+        const t = prompt('Paste a sample JSON value to infer the schema from:'); if (!t) return
+        try { onChange(inferSchema(JSON.parse(t))); setRev(r => r + 1) } catch (e: any) { alert('Not valid JSON: ' + e.message) }
+      }}>Infer from sample…</button>{value && <button onClick={() => { onChange(undefined); setRev(r => r + 1) }}>Clear</button>}</div>
+    </div>
   )
 }
 

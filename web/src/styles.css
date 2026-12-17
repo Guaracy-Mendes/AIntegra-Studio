@@ -56,3 +56,4 @@ pre{background:#f6f7fa;border:1px solid var(--line);border-radius:6px;padding:8p
 code{font:12px ui-monospace,Menlo,monospace;background:#edf0f7;padding:1px 5px;border-radius:4px}.card .form{margin:0}
 .play input[type=range]{flex:1;accent-color:var(--accent)}.dot.queued{background:#dee2e6}
 .win.wide{width:640px}
+.schemas{margin:6px 0 10px}.schemas summary{cursor:pointer;font-weight:600;font-size:12px;margin-bottom:6px}
