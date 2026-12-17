@@ -19,6 +19,16 @@ jobs:
       mongo:
         image: mongo:7
         ports: ["27017:27017"]
+      mysql:
+        image: mysql:8
+        env: { MYSQL_ROOT_PASSWORD: aintegra, MYSQL_DATABASE: aintegra }
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -paintegra" --health-interval 5s --health-retries 20
+      ldap:
+        image: osixia/openldap:1.5.0
+        env: { LDAP_ORGANISATION: Test, LDAP_DOMAIN: example.org, LDAP_ADMIN_PASSWORD: admin }
+        ports: ["389:389"]
       kafka:
         image: apache/kafka:4.0.1
         ports: ["9092:9092"]
@@ -35,6 +45,8 @@ jobs:
           KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
     env:
       AINTEGRA_TEST_KAFKA: localhost:9092
+      AINTEGRA_TEST_MYSQL_URL: mysql://root:aintegra@127.0.0.1:3306/aintegra
+      AINTEGRA_TEST_LDAP_URL: ldap://127.0.0.1:389
       AINTEGRA_TEST_DATABASE_URL: postgres://aintegra:aintegra@localhost:5432/aintegra
       AINTEGRA_TEST_REDIS_URL: redis://localhost:6379
       AINTEGRA_TEST_AMQP_URL: amqp://guest:guest@localhost:5672/%2f

@@ -8,7 +8,7 @@ const PLANNED: &[(&str, &str, &str, bool)] = &[
     ("db.jdbc", "JDBC", "Connectors", true), 
     ("jms", "ActiveMQ / JMS", "Connectors", true), ("ftp", "FTP / FTPS / SFTP", "Connectors", true),
     
-    ("grpc", "gRPC", "Connectors", false), ("ldap", "LDAP", "Connectors", true),
+    ("grpc", "gRPC", "Connectors", false), 
     
     ("smpp", "SMPP", "Connectors", true), ("reactive", "Reactive Streams", "Connectors", false),
     
