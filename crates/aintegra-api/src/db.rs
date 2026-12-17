@@ -31,8 +31,12 @@ pub struct Deployment { pub id: String, pub workflow_id: String, pub version: u3
 #[derive(Debug, Clone, Serialize)]
 pub struct Audit { pub ts: DateTime<Utc>, pub action: String, pub target: String, pub actor: String }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CatVersion { pub version: u32, pub uploaded_at: DateTime<Utc>, pub hash: String, pub catalog: aintegra_catalog::Catalog }
+
 #[derive(Default)]
 pub struct Inner {
+    pub catalogs: Vec<(String, Vec<CatVersion>)>,
     pub order: Vec<String>,
     pub workflows: HashMap<String, WorkflowRec>,
     pub variables: Vec<Variable>,
@@ -101,5 +105,21 @@ mod tests {
         assert_eq!(d["nodes"]["added"], json!(["c"]));
         assert_eq!(d["nodes"]["removed"], json!(["b"]));
         assert_eq!(d["nodes"]["changed"], json!(["a"]));
+    }
+}
+
+pub fn slug(s: &str) -> String {
+    let t: String = s.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    t.split('-').filter(|x| !x.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+impl aintegra_catalog::CatalogLookup for Db {
+    fn lookup(&self, catalog: &str, version: Option<&str>) -> Option<aintegra_catalog::Catalog> {
+        let g = self.inner.read().unwrap();
+        let (_, vs) = g.catalogs.iter().find(|(id, vs)| id == catalog || vs.last().map(|v| v.catalog.title == catalog).unwrap_or(false))?;
+        match version.filter(|v| !v.is_empty() && *v != "latest") {
+            None => vs.last().map(|v| v.catalog.clone()),
+            Some(v) => { let n: u32 = v.trim_start_matches('v').parse().ok()?; vs.iter().find(|x| x.version == n).map(|x| x.catalog.clone()) }
+        }
     }
 }

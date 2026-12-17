@@ -118,3 +118,33 @@ async fn versions_diff_and_validation_gate() {
     let agents = jget(&c, &format!("{base}/v1/agents")).await;
     assert!(agents["items"].as_array().unwrap().iter().any(|a| a["type_id"] == "flow.loop"));
 }
+
+const SPEC: &str = r##"{"openapi":"3.0.0","info":{"title":"Pet Store","version":"1"},"servers":[{"url":"http://x"}],
+ "paths":{"/pets":{"post":{"operationId":"createPet","requestBody":{"content":{"application/json":{"schema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}}}},
+ "responses":{"201":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"}}}}}}}}}}}"##;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_upload_versions_diff_mock_and_agent() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (st, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/catalogs"), json!({"spec": SPEC})).await;
+    assert_eq!((st, r["id"].clone(), r["version"].clone()), (201, json!("pet-store"), json!(1)));
+    let (st, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/catalogs"), json!({"spec": SPEC})).await;
+    assert_eq!((st, r["unchanged"].clone()), (200, json!(true)));
+    let v2 = SPEC.replace(r#""required":["name"]"#, r#""required":["name","tag"]"#).replace(r#""properties":{"name":{"type":"string"}}"#, r#""properties":{"name":{"type":"string"},"tag":{"type":"string"}}"#);
+    let (st, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/catalogs"), json!({"spec": v2})).await;
+    assert_eq!(st, 201, "{r}");
+    assert!(r["diff"]["breaking"][0].as_str().unwrap().contains("`tag` is now required"), "{r}");
+    let (st, _) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/catalogs"), json!({"spec": "swagger: '2.0'"})).await;
+    assert_eq!(st, 422);
+    let m = jget(&c, &format!("{base}/v1/catalogs/pet-store/operations/createPet/mock")).await;
+    assert_eq!(m["response"], json!({"id": 1, "name": "string"}));
+    // a workflow using the api.catalog agent in mock mode
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"cat","nodes":[
+        {"id":"t","type":"trigger.manual"},{"id":"a","type":"api.catalog","config":{"catalog":"pet-store","operation":"createPet","mock":true}}],"edges":[["t","a"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    let (st, run) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"body":{}})).await;
+    assert_eq!(st, 200, "{run}");
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert_eq!(run["output"]["id"], 1);
+}

@@ -1,0 +1,16 @@
+[package]
+name = "aintegra-catalog"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aintegra-core = { path = "../aintegra-core" }
+aintegra-agent-sdk = { path = "../aintegra-agent-sdk" }
+aintegra-agents = { path = "../aintegra-agents" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["time", "macros", "rt"] }

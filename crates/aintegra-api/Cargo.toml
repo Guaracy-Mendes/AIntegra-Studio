@@ -27,6 +27,7 @@ sha2 = "0.11.3"
 hex = "0.4.3"
 tower = { version = "0.5.3", features = ["util"] }
 schemars = "1.2.3"
+aintegra-catalog = { version = "0.1.0", path = "../aintegra-catalog" }
 
 [dev-dependencies]
 http-body-util = "0.1.5"

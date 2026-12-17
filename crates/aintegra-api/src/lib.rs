@@ -24,8 +24,10 @@ pub struct AppState { pub engine: Engine, pub db: Arc<Db> }
 
 impl AppState {
     pub fn new() -> Self {
-        let reg = Arc::new(aintegra_agents::default_registry());
-        Self { engine: Engine::new(reg, Arc::new(aintegra_script::QuickJs::default())), db: Arc::new(Db::default()) }
+        let db = Arc::new(Db::default());
+        let mut reg = aintegra_agents::default_registry();
+        reg.register(aintegra_catalog::ApiCatalogAgent(db.clone()));
+        Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db }
     }
 }
 impl Default for AppState { fn default() -> Self { Self::new() } }
@@ -55,6 +57,10 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/workflows/{id}/run", post(run_workflow))
         .route("/v1/workflows/{id}/deploy", post(deploy))
         .route("/v1/deployments", get(list_deployments))
+        .route("/v1/catalogs", get(list_catalogs).post(upload_catalog))
+        .route("/v1/catalogs/{id}", get(get_catalog))
+        .route("/v1/catalogs/{id}/diff", get(diff_catalog))
+        .route("/v1/catalogs/{id}/operations/{op}/mock", get(mock_operation))
         .route("/v1/variables", get(list_vars).post(create_var))
         .route("/v1/variables/{id}", axum::routing::put(update_var).delete(delete_var))
         .route("/v1/variables/{id}/reveal", post(reveal_var))
@@ -387,4 +393,56 @@ async fn exec_stream(State(s): State<AppState>) -> Sse<impl Stream<Item = Result
         loop { match rx.recv().await { Ok(v) => yield Ok(Event::default().event("execution").json_data(v).unwrap_or_default()), Err(RecvError::Lagged(_)) => continue, Err(_) => break } }
     };
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+// ---------- API catalog ----------
+#[derive(Deserialize)]
+struct UploadReq { spec: String, #[serde(default)] id: Option<String> }
+
+async fn upload_catalog(State(s): State<AppState>, Json(q): Json<UploadReq>) -> R<(StatusCode, Json<Value>)> {
+    let cat = aintegra_catalog::import_openapi(&q.spec).map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "INVALID_SPEC", e))?;
+    let id = q.id.filter(|i| !i.is_empty()).unwrap_or_else(|| slug(&cat.title));
+    let hash = content_hash(&serde_json::to_value(&cat).unwrap());
+    let mut g = s.db.inner.write().unwrap();
+    let pos = g.catalogs.iter().position(|(i, _)| *i == id);
+    let idx = match pos { Some(i) => i, None => { g.catalogs.push((id.clone(), vec![])); g.catalogs.len() - 1 } };
+    let vs = &mut g.catalogs[idx].1;
+    if let Some(last) = vs.last() { if last.hash == hash { return Ok((StatusCode::OK, Json(json!({"id": id, "version": last.version, "unchanged": true})))); } }
+    let diff = vs.last().map(|p| aintegra_catalog::diff_catalogs(&p.catalog, &cat));
+    let version = vs.last().map(|v| v.version + 1).unwrap_or(1);
+    vs.push(CatVersion { version, uploaded_at: Utc::now(), hash, catalog: cat });
+    g.audit("catalog.upload", &format!("{id}@v{version}"));
+    Ok((StatusCode::CREATED, Json(json!({"id": id, "version": version, "unchanged": false, "diff": diff}))))
+}
+
+async fn list_catalogs(State(s): State<AppState>) -> Json<Value> {
+    let g = s.db.inner.read().unwrap();
+    Json(json!({"items": g.catalogs.iter().filter_map(|(id, vs)| vs.last().map(|l| json!({"id": id, "title": l.catalog.title, "latest_version": l.version, "api_version": l.catalog.version, "operations": l.catalog.operations.len(), "servers": l.catalog.servers}))).collect::<Vec<_>>()}))
+}
+
+#[derive(Deserialize, Default)]
+struct VerQ { version: Option<u32>, from: Option<u32>, to: Option<u32> }
+
+fn cat_version(s: &AppState, id: &str, v: Option<u32>) -> Result<CatVersion, ApiError> {
+    let g = s.db.inner.read().unwrap();
+    let (_, vs) = g.catalogs.iter().find(|(i, _)| i == id).ok_or_else(|| ApiError::not_found("catalog"))?;
+    match v { None => vs.last(), Some(n) => vs.iter().find(|x| x.version == n) }.cloned().ok_or_else(|| ApiError::not_found("catalog version"))
+}
+
+async fn get_catalog(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<VerQ>) -> R {
+    let v = cat_version(&s, &id, q.version)?;
+    let n = s.db.inner.read().unwrap().catalogs.iter().find(|(i, _)| *i == id).map(|(_, v)| v.len()).unwrap_or(0);
+    Ok(Json(json!({"id": id, "version": v.version, "versions": n, "uploaded_at": v.uploaded_at, "catalog": v.catalog})))
+}
+
+async fn diff_catalog(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<VerQ>) -> R {
+    let (a, b) = (cat_version(&s, &id, q.from)?, cat_version(&s, &id, q.to)?);
+    Ok(Json(serde_json::to_value(aintegra_catalog::diff_catalogs(&a.catalog, &b.catalog)).unwrap()))
+}
+
+async fn mock_operation(State(s): State<AppState>, Path((id, op)): Path<(String, String)>, Query(q): Query<VerQ>) -> R {
+    let v = cat_version(&s, &id, q.version)?;
+    let o = v.catalog.operation(&op).ok_or_else(|| ApiError::not_found("operation"))?;
+    let resp = o.responses.iter().find(|(c, _)| c.starts_with('2')).map(|(_, sc)| aintegra_catalog::mock_from_schema(sc)).unwrap_or(Value::Null);
+    Ok(Json(json!({"request": o.request_body.as_ref().map(aintegra_catalog::mock_from_schema), "response": resp})))
 }
