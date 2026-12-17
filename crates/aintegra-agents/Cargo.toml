@@ -21,7 +21,7 @@ aintegra-core = { path = "../aintegra-core" }
 aintegra-agent-sdk = { path = "../aintegra-agent-sdk" }
 aintegra-script = { path = "../aintegra-script" }
 jsonata-core = "2.3.4"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "mysql", "mysql-rsa", "json", "chrono", "rust_decimal"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "mysql", "mysql-rsa", "json", "chrono", "rust_decimal"] }
 redis = { version = "1.8.5", features = ["tokio-comp"] }
 lapin = "4.13.0"
 base64 = "0.23.1"

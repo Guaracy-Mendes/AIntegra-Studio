@@ -615,3 +615,20 @@ async fn failed_executions_are_emailed_when_smtp_is_configured() {
     }
     assert_eq!(n, 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gitops_snapshot_round_trips_between_servers() {
+    let (a, b) = (serve(app(AppState::new())).await, serve(app(AppState::new())).await);
+    let c = reqwest::Client::new();
+    jsend(&c, reqwest::Method::POST, &format!("{a}/v1/workflows"), json!({"name":"one","nodes":[{"id":"t","type":"trigger.manual"}]})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{a}/v1/variables"), json!({"id":"","name":"region","scope":"global","value":"eu"})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{a}/v1/variables"), json!({"id":"","name":"pw","scope":"global","secure":true,"value":"s3"})).await;
+    let snap = jget(&c, &format!("{a}/v1/gitops/export")).await;
+    assert!(!snap.to_string().contains("s3"), "secure values must not be exported");
+    let (st, r) = jsend(&c, reqwest::Method::POST, &format!("{b}/v1/gitops/import"), snap.clone()).await;
+    assert_eq!((st, r["workflows"]["created"].clone()), (200, json!(1)), "{r}");
+    let (_, r2) = jsend(&c, reqwest::Method::POST, &format!("{b}/v1/gitops/import"), snap).await;
+    assert_eq!((r2["workflows"]["created"].clone(), r2["workflows"]["updated"].clone()), (json!(0), json!(1)), "{r2}");
+    assert_eq!(jget(&c, &format!("{b}/v1/workflows")).await["items"].as_array().unwrap().len(), 1);
+    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{b}/v1/gitops/import"), json!({"workflows":[{"id":"x"}]})).await.0, 400);
+}

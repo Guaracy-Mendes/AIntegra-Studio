@@ -99,6 +99,8 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/variables", get(list_vars).post(create_var))
         .route("/v1/variables/{id}", axum::routing::put(update_var).delete(delete_var))
         .route("/v1/variables/{id}/reveal", post(reveal_var))
+        .route("/v1/gitops/export", get(gitops_export))
+        .route("/v1/gitops/import", post(gitops_import))
         .route("/v1/variables-export", get(export_vars))
         .route("/v1/variables-import", post(import_vars))
         .route("/v1/audit", get(|State(s): State<AppState>| async move { Json(json!({"items": s.db.inner.read().unwrap().audit.iter().rev().take(200).collect::<Vec<_>>()})) }))
@@ -297,6 +299,35 @@ async fn delete_var(State(s): State<AppState>, Path(id): Path<String>) -> R<Stat
     Ok(StatusCode::NO_CONTENT)
 }
 /// Secure values never leave through export: they are listed without a value and must be re-entered after import.
+/// Source-control friendly snapshot: every workflow draft plus non-secure variables (secure values never leave the server).
+async fn gitops_export(State(s): State<AppState>) -> Json<Value> {
+    let wfs: Vec<Value> = { let g = s.db.inner.read().unwrap(); g.order.iter().filter_map(|id| g.workflows.get(id)).map(|r| r.draft.clone()).collect() };
+    let vars = export_vars(State(s)).await.0;
+    Json(json!({"format": 1, "workflows": wfs, "variables": vars["variables"]}))
+}
+/// Applies a snapshot: workflows are created, or their draft replaced when the id exists (published versions are untouched).
+async fn gitops_import(State(s): State<AppState>, Json(doc): Json<Value>) -> R {
+    let list = doc["workflows"].as_array().cloned().unwrap_or_default();
+    for w in &list { parse_wf(w)?; if w["id"].as_str().unwrap_or("").is_empty() || w["name"].as_str().unwrap_or("").is_empty() { return Err(ApiError::bad("every workflow needs `id` and `name`")); } }
+    let (mut created, mut updated) = (0, 0);
+    {
+        let mut g = s.db.inner.write().unwrap();
+        for w in list {
+            let id = w["id"].as_str().unwrap().to_string();
+            if let Some(r) = g.workflows.get_mut(&id) {
+                r.name = w["name"].as_str().unwrap().into(); r.description = w["description"].as_str().unwrap_or("").into(); r.draft = w; r.updated_at = Utc::now();
+                let rr = r.clone(); if let Some(m) = &g.meta { m.workflow(&rr); } updated += 1;
+            } else {
+                let rec = WorkflowRec { id: id.clone(), name: w["name"].as_str().unwrap().into(), description: w["description"].as_str().unwrap_or("").into(), draft: w, updated_at: Utc::now(), versions: vec![] };
+                if let Some(m) = &g.meta { m.workflow(&rec); }
+                g.order.push(id.clone()); g.workflows.insert(id, rec); created += 1;
+            }
+        }
+        g.audit("gitops.import", &format!("{created} created, {updated} updated"));
+    }
+    let vars = if doc["variables"].is_array() { import_vars(State(s), Json(json!({"variables": doc["variables"]}))).await?.0 } else { json!(null) };
+    Ok(Json(json!({"workflows": {"created": created, "updated": updated}, "variables": vars})))
+}
 async fn export_vars(State(s): State<AppState>) -> Json<Value> {
     let g = s.db.inner.read().unwrap();
     Json(json!({"variables": g.variables.iter().map(|v| json!({"name": v.name, "scope": v.scope, "secure": v.secure, "description": v.description, "value": if v.secure { Value::Null } else { v.value.clone() }})).collect::<Vec<_>>()}))

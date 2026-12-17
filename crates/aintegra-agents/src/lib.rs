@@ -10,6 +10,7 @@ pub mod mongo;
 pub mod mysql;
 pub mod format;
 pub mod http;
+pub mod jdbc;
 pub mod jms;
 pub mod kafka;
 pub mod ldap;
@@ -48,6 +49,7 @@ pub fn default_registry() -> Registry {
     ldap::register(&mut r);
     mysql::register(&mut r);
     kafka::register(&mut r);
+    jdbc::register(&mut r);
     rag::register(&mut r);
     planned::declare_all(&mut r);
     r

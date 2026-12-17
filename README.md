@@ -85,5 +85,9 @@ API catalog, versioned publish and deploy, the Camel JVM runtime with an agent b
 traces, the web designer with live executions and replay, and a Docker image. Connectors that talk to real servers are tested against
 real servers (Postgres, MySQL, MongoDB, Redis, RabbitMQ, Kafka, ActiveMQ, LDAP, SFTP, FTP); SMPP uses a stub SMSC.
 
-Not done yet: generic JDBC, multi-tenant RLS. See
+`db.jdbc` takes a JDBC URL for PostgreSQL, MySQL/MariaDB or SQLite (Oracle, SQL Server and other engines need a JDBC driver and are rejected).
+
+GitOps: `GET /v1/gitops/export` and `POST /v1/gitops/import` move workflow drafts and non-secure variables as one JSON snapshot; `scripts/gitops.sh export|import <dir>` keeps them as files in a git directory.
+
+Not done yet: JDBC drivers for other engines, a gRPC bridge for the Camel runtime (HTTP today), multi-tenant RLS. See
 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the progress log.

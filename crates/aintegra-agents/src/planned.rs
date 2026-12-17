@@ -5,7 +5,6 @@ use aintegra_agent_sdk::{AgentDescriptor, Registry};
 const PLANNED: &[(&str, &str, &str, bool)] = &[
      
     
-    ("db.jdbc", "JDBC", "Connectors", true), 
      
     
     
