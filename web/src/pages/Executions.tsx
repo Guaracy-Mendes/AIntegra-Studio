@@ -1,0 +1,101 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { api, type ExecEvent, type ExecSummary, type TaskRun } from '../api'
+
+export function Executions({ id }: { id?: string }) {
+  const [items, setItems] = useState<ExecSummary[]>([])
+  const [status, setStatus] = useState('')
+  const load = () => api.get('/v1/executions' + (status ? `?status=${status}` : '')).then(r => setItems(r.items))
+  useEffect(() => { load() }, [status])
+  useEffect(() => { // live list: any execution status change triggers a refresh
+    const es = new EventSource('/v1/executions/stream')
+    let t: number | undefined
+    es.addEventListener('execution', () => { clearTimeout(t); t = window.setTimeout(load, 150) })
+    return () => es.close()
+  }, [status])
+  return (
+    <div className="split">
+      <section className="list">
+        <div className="row"><h1>Executions</h1><span className="grow" />
+          <select value={status} onChange={e => setStatus(e.target.value)}><option value="">all</option><option>running</option><option>succeeded</option><option>failed</option><option>cancelled</option></select></div>
+        {items.length === 0 && <p className="empty">No executions yet. Run a workflow from the designer.</p>}
+        {items.map(e => (
+          <a key={e.id} href={`#/executions/${e.id}`} className={'xrow' + (e.id === id ? ' on' : '')}>
+            <span className={'badge ' + e.status}>{e.status}</span><b>{e.workflow_name || e.workflow_id}</b>
+            <span className="muted">{e.trigger}{e.uses_mocks ? ' · mock' : ''} · {e.duration_ms != null ? e.duration_ms + ' ms' : '…'}</span>
+            <span className="muted">{new Date(e.started_at).toLocaleTimeString()}</span></a>))}
+      </section>
+      <section className="detail">{id ? <Detail key={id} id={id} /> : <p className="empty">Select an execution to see its tasks and logs.</p>}</section>
+    </div>
+  )
+}
+
+function Detail({ id }: { id: string }) {
+  const [ex, setEx] = useState<ExecSummary | null>(null)
+  const [tasks, setTasks] = useState<TaskRun[]>([])
+  const [events, setEvents] = useState<ExecEvent[]>([])
+  const [sel, setSel] = useState<string | null>(null)
+  const logRef = useRef<HTMLDivElement>(null)
+  const refresh = () => Promise.all([api.get('/v1/executions/' + id), api.get(`/v1/executions/${id}/tasks`)]).then(([e, t]) => { setEx(e); setTasks(t.items) })
+  useEffect(() => {
+    refresh()
+    const es = new EventSource(`/v1/executions/${id}/stream`)
+    let t: number | undefined
+    es.addEventListener('exec', (m: MessageEvent) => {
+      const ev: ExecEvent = JSON.parse(m.data)
+      setEvents(p => p.some(x => x.seq === ev.seq) ? p : [...p, ev])
+      clearTimeout(t); t = window.setTimeout(refresh, 100)
+      if (ev.kind === 'execution.finished') es.close()
+    })
+    return () => es.close()
+  }, [id])
+  useEffect(() => { logRef.current?.scrollTo(0, logRef.current.scrollHeight) }, [events.length])
+
+  const ordered = useMemo(() => {
+    const out: { t: TaskRun; depth: number }[] = []
+    const walk = (parent: string | null, depth: number) => tasks.filter(t => t.parent_id === parent).forEach(t => { out.push({ t, depth }); walk(t.id, depth + 1) })
+    walk(null, 0); return out
+  }, [tasks])
+  const cur = tasks.find(t => t.id === sel)
+  const shown = sel ? events.filter(e => e.task_run_id === sel) : events
+  const cancel = () => api.post(`/v1/executions/${id}/cancel`)
+
+  if (!ex) return <p className="muted">Loading…</p>
+  return (
+    <div>
+      <div className="row"><h2>{ex.workflow_name}</h2><span className={'badge ' + ex.status}>{ex.status}</span><span className="muted">v{ex.version} · {ex.env} · {ex.trigger}</span>
+        <span className="grow" />{ex.status === 'running' && <button className="danger" onClick={cancel}>Cancel</button>}</div>
+      {ex.error && <p className="error">{ex.error.code}: {ex.error.message}</p>}
+      <div className="cols">
+        <div>
+          <h3>Tasks</h3>
+          <table className="tasks"><tbody>
+            {ordered.map(({ t, depth }) => (
+              <tr key={t.id} className={t.id === sel ? 'on' : ''} onClick={() => setSel(t.id === sel ? null : t.id)}>
+                <td style={{ paddingLeft: 8 + depth * 16 }}><span className={'dot ' + t.status} />{t.label}{t.iteration != null && <span className="muted"> #{t.iteration + 1}</span>}{t.is_mock && <span className="chip">mock</span>}</td>
+                <td className="muted">{t.agent_type}</td><td className="muted">{t.attempt > 1 ? `${t.attempt} tries · ` : ''}{t.duration_ms ?? '…'} ms</td></tr>))}
+          </tbody></table>
+          {cur && <div className="io"><h3>{cur.label}</h3>
+            {cur.error && <p className="error">{cur.error.code}: {cur.error.message}</p>}
+            <h4>Input</h4><pre>{JSON.stringify(cur.input, null, 2)}</pre><h4>Output</h4><pre>{JSON.stringify(cur.output, null, 2)}</pre></div>}
+        </div>
+        <div>
+          <h3>Log {sel ? <span className="muted">(selected task)</span> : null}</h3>
+          <div className="log" ref={logRef}>
+            {shown.filter(e => e.kind !== 'task.output' || !sel).map(e => (
+              <div key={e.seq} className={'ln ' + e.level}><span className="muted">{new Date(e.ts).toLocaleTimeString()}</span> <b>{e.task_id ?? 'execution'}</b> <i>{e.kind}</i> {summ(e)}</div>))}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function summ(e: ExecEvent) {
+  const d = e.data ?? {}
+  if (e.kind === 'task.log') return d.message
+  if (e.kind === 'task.error') return `${d.code}: ${d.message}`
+  if (e.kind === 'task.finished') return `${d.status} in ${d.duration_ms} ms`
+  if (e.kind === 'task.retry') return `attempt ${d.attempt} after ${d.wait_ms} ms`
+  if (e.kind === 'execution.finished') return `${d.status} in ${d.duration_ms} ms`
+  return ''
+}

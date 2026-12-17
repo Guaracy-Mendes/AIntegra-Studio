@@ -1,12 +1,19 @@
 use aintegra_api::{app, AppState};
+use tower_http::services::{ServeDir, ServeFile};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into())).init();
     let addr = std::env::var("AINTEGRA_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let mut router = app(AppState::new());
+    // Serve the built web UI (no external assets) when present.
+    let web = std::env::var("AINTEGRA_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
+    if std::path::Path::new(&web).join("index.html").exists() {
+        tracing::info!("serving web UI from {web}");
+        router = router.fallback_service(ServeDir::new(&web).fallback(ServeFile::new(format!("{web}/index.html"))));
+    }
     tracing::info!("AIntegra API listening on http://{addr}");
-    let router = app(AppState::new()).layer(tower_http::cors::CorsLayer::permissive());
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router.layer(tower_http::cors::CorsLayer::permissive())).await?;
     Ok(())
 }

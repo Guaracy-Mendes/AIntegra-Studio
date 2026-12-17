@@ -46,7 +46,7 @@ pub async fn call(c: &reqwest::Client, method: &str, url: &str, headers: Option<
 #[async_trait]
 impl Agent for HttpRequest {
     fn descriptor(&self) -> AgentDescriptor {
-        let (label, desc) = match self.id { "webhook.out" => ("Webhook (outbound)", "Signed POST to a URL"), _ => ("HTTP/S request", "Direct HTTP call, no catalog") };
+        let (label, desc) = match self.id { "webhook.out" => ("Webhook (outbound)", "Signed POST to a URL"), "api.http" => ("HTTP/S API call", "REST call with method, headers, query and body"), _ => ("HTTP/S request", "Direct HTTP call, no catalog") };
         AgentDescriptor::new(self.id, label, if self.id == "webhook.out" { "Connectors" } else { "API calls" }, desc).schema(json!({
             "type":"object","required":["url"],"properties":{"method":{"enum":["GET","POST","PUT","PATCH","DELETE"]},"url":{"type":"string"},
             "headers":{"type":"object"},"query":{"type":"object"},"body":{},"timeout_ms":{"type":"integer"}}}))

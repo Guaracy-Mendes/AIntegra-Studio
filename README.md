@@ -12,6 +12,7 @@ Agentic integration platform (iPaaS). Every workflow task is an agent exchanging
   - `aintegra-script` QuickJS sandbox
   - `aintegra-agents` format / data / http / flow / ai agents (more connectors declared, not yet implemented)
   - `aintegra-engine` graph executor: decision, loop, try/catch/finally, parallel, retry, timeout, mocks, cancel, ordered events
+  - `aintegra-catalog` OpenAPI import, version diff (breaking changes), mock data, `api.catalog` agent
   - `aintegra-api` axum REST + SSE + webhook ingress
 - `schemas/` generated JSON Schemas / agent catalog; `db/migrations/` Postgres schema (not wired yet — stores are in-memory)
 
@@ -26,6 +27,14 @@ Quick try:
       {"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"mapping":{"hi":"${body.name}"}}}],"edges":[["t","m"]]}'
     curl -XPOST localhost:8080/v1/workflows/<id>/run -H 'content-type: application/json' -d '{"body":{"name":"Ana"}}'
     curl -N localhost:8080/v1/executions/<exec_id>/stream
+
+## Web UI
+
+    cd web && npm install && npm run build      # then the API serves web/dist at http://127.0.0.1:8080/
+    cd web && npm run dev                       # or Vite dev server with a proxy to the API on :8080
+
+Pages: workflows list, designer (React Flow canvas, agent palette, config window, validate/publish/run),
+executions (live task tree + streamed log), API catalog (OpenAPI upload, versions, mock data).
 
 ## Status
 

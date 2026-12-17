@@ -38,3 +38,4 @@ next-env.d.ts
 # Rust
 target/
 node_modules/
+web/dist/
