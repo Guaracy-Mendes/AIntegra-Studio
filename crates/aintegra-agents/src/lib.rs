@@ -8,6 +8,7 @@ pub mod mongo;
 pub mod mysql;
 pub mod format;
 pub mod http;
+pub mod jms;
 pub mod kafka;
 pub mod ldap;
 pub mod planned;
@@ -34,6 +35,7 @@ pub fn default_registry() -> Registry {
     preset::register(&mut r);
     aws::register(&mut r);
     mongo::register(&mut r);
+    jms::register(&mut r);
     sftp::register(&mut r);
     ldap::register(&mut r);
     mysql::register(&mut r);
