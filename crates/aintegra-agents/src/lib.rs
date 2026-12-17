@@ -6,6 +6,7 @@ pub mod flow;
 pub mod format;
 pub mod http;
 pub mod planned;
+pub mod preset;
 pub mod rabbit;
 pub mod webapis;
 pub mod redis_agent;
@@ -23,6 +24,7 @@ pub fn default_registry() -> Registry {
     redis_agent::register(&mut r);
     rabbit::register(&mut r);
     webapis::register(&mut r);
+    preset::register(&mut r);
     planned::declare_all(&mut r);
     r
 }

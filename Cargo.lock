@@ -90,6 +90,7 @@ dependencies = [
  "aintegra-core",
  "aintegra-script",
  "async-trait",
+ "base64 0.23.1",
  "csv",
  "jsonata-core",
  "jsonschema",

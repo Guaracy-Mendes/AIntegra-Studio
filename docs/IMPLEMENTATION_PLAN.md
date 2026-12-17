@@ -269,4 +269,4 @@ Code + tests + docs; schema/OpenAPI updated; accessibility checked (UI); telemet
 | AI | `ai.llm`, `ai.embed`, `ai.agent` (tool-calling loop over other agents, step limit, masked) |
 | Connectors (real, tested) | HTTP, webhook.out, GraphQL, SOAP, PostgreSQL, PGVector, Redis, RabbitMQ publish/get |
 | Editor | Monaco bundled locally (offline) in a code window for script/condition/query |
-| Not started | Camel runtime (JVM) + gRPC bridge, RBAC/OIDC, Kafka/SFTP/Mongo/Neo4j/etc. connectors, RAG, OpenTelemetry |
+| Not started | Camel runtime (JVM) + gRPC bridge, RBAC/OIDC, Kafka/SFTP/Mongo/Neo4j/etc. connectors (Elasticsearch, Stripe, Zendesk, ServiceNow, WhatsApp now done as REST presets), RAG, OpenTelemetry |
