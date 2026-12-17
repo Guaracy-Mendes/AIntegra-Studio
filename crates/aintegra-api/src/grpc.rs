@@ -9,7 +9,7 @@
 //! `error_message` (not as a gRPC status) so callers can read the retry classification. Auth: `authorization: Bearer <token>`
 //! metadata, with the same tokens as the HTTP API (editor role needed).
 use crate::{identify, run_agent, AppState, Role};
-use std::{convert::Infallible, future::Future, pin::Pin, sync::Arc, task::{Context, Poll}};
+use std::{convert::Infallible, future::Future, pin::Pin, task::{Context, Poll}};
 use tonic::{body::Body, codegen::http, server::{Grpc, NamedService, UnaryService}, Request, Response, Status};
 use tonic_prost::ProstCodec;
 
@@ -70,11 +70,33 @@ impl tower::Service<http::Request<Body>> for BridgeService {
     }
 }
 
+/// TLS for the bridge: PEM files for the server certificate and key, plus an optional CA that client certificates must chain to (mutual TLS).
+#[derive(Clone, Debug, Default)]
+pub struct Tls { pub cert: String, pub key: String, pub client_ca: Option<String> }
+impl Tls {
+    /// `AINTEGRA_GRPC_TLS_CERT` + `AINTEGRA_GRPC_TLS_KEY` (+ `AINTEGRA_GRPC_TLS_CLIENT_CA`); `None` when no certificate is configured.
+    pub fn from_env() -> Option<Self> {
+        let e = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Some(Self { cert: e("AINTEGRA_GRPC_TLS_CERT")?, key: e("AINTEGRA_GRPC_TLS_KEY")?, client_ca: e("AINTEGRA_GRPC_TLS_CLIENT_CA") })
+    }
+    fn config(&self) -> std::io::Result<tonic::transport::ServerTlsConfig> {
+        use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+        let mut c = ServerTlsConfig::new().identity(Identity::from_pem(std::fs::read(&self.cert)?, std::fs::read(&self.key)?));
+        if let Some(ca) = &self.client_ca { c = c.client_ca_root(Certificate::from_pem(std::fs::read(ca)?)); }
+        Ok(c)
+    }
+}
+
 /// Serves the bridge on `addr` until the task is dropped.
-pub fn spawn(state: AppState, addr: std::net::SocketAddr) -> tokio::task::JoinHandle<()> {
+pub fn spawn(state: AppState, addr: std::net::SocketAddr) -> tokio::task::JoinHandle<()> { spawn_tls(state, addr, None) }
+
+pub fn spawn_tls(state: AppState, addr: std::net::SocketAddr, tls: Option<Tls>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let svc = Arc::new(BridgeService(state));
-        let r = tonic::transport::Server::builder().add_service((*svc).clone()).serve(addr).await;
+        let mut b = tonic::transport::Server::builder();
+        if let Some(t) = tls {
+            match t.config().and_then(|c| b.tls_config(c).map_err(std::io::Error::other)) { Ok(nb) => b = nb, Err(e) => { tracing::error!("gRPC bridge TLS: {e}"); return; } }
+        }
+        let r = b.add_service(BridgeService(state)).serve(addr).await;
         if let Err(e) = r { tracing::error!("gRPC bridge stopped: {e}"); }
     })
 }

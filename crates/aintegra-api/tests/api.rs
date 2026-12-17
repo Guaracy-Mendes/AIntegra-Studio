@@ -658,3 +658,24 @@ async fn grpc_bridge_executes_agents_and_checks_tokens() {
     assert_eq!(grpc_call(addr, None, "data.transform", json!({})).await.unwrap_err().code(), tonic::Code::Unauthenticated);
     assert_eq!(grpc_call(addr, Some("tv"), "data.transform", json!({})).await.unwrap_err().code(), tonic::Code::PermissionDenied);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_bridge_serves_tls() {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let addr = l.local_addr().unwrap(); drop(l);
+    aintegra_api::grpc::spawn_tls(AppState::new(), addr, Some(aintegra_api::grpc::Tls { cert: format!("{dir}/grpc-test.crt"), key: format!("{dir}/grpc-test.key"), client_ca: None }));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ca = Certificate::from_pem(std::fs::read(format!("{dir}/grpc-test.crt")).unwrap());
+    let ch = Endpoint::from_shared(format!("https://localhost:{}", addr.port())).unwrap().tls_config(ClientTlsConfig::new().ca_certificate(ca).domain_name("localhost")).unwrap().connect().await.unwrap();
+    let mut g = tonic::client::Grpc::new(ch);
+    g.ready().await.unwrap();
+    let codec = tonic_prost::ProstCodec::<aintegra_api::grpc::ExecuteRequest, aintegra_api::grpc::ExecuteResponse>::default();
+    let r = g.unary(tonic::Request::new(aintegra_api::grpc::ExecuteRequest { agent_type: "data.transform".into(), request_json: json!({"body": {"a": 1}, "config": {"expression": "a + 1"}}).to_string() }), "/aintegra.Bridge/Execute".parse().unwrap(), codec).await.unwrap().into_inner();
+    assert_eq!(r.error_code, "", "{r:?}");
+    // a plaintext client cannot talk to the TLS port
+    let plain = Endpoint::from_shared(format!("http://{addr}")).unwrap().connect().await;
+    if let Ok(ch) = plain { let mut g = tonic::client::Grpc::new(ch); assert!(g.ready().await.is_err() || {
+        let codec = tonic_prost::ProstCodec::<aintegra_api::grpc::ExecuteRequest, aintegra_api::grpc::ExecuteResponse>::default();
+        g.unary(tonic::Request::new(aintegra_api::grpc::ExecuteRequest::default()), "/aintegra.Bridge/Execute".parse().unwrap(), codec).await.is_err() }); }
+}

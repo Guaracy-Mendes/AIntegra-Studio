@@ -36,7 +36,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(a) = std::env::var("AINTEGRA_GRPC_ADDR").ok().filter(|v| !v.is_empty()) {
         let a: std::net::SocketAddr = a.parse().map_err(|e| anyhow::anyhow!("AINTEGRA_GRPC_ADDR: {e}"))?;
         tracing::info!("gRPC bridge listening on {a}");
-        aintegra_api::grpc::spawn(state.clone(), a);
+        let tls = aintegra_api::grpc::Tls::from_env();
+        if tls.is_none() { tracing::warn!("gRPC bridge without TLS (set AINTEGRA_GRPC_TLS_CERT and AINTEGRA_GRPC_TLS_KEY)"); }
+        aintegra_api::grpc::spawn_tls(state.clone(), a, tls);
     }
     aintegra_api::alerts::spawn(state.clone(), std::env::var("AINTEGRA_ALERT_WEBHOOK").ok().filter(|v| !v.is_empty()));
     if let Some(ep) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|v| !v.is_empty()) { tracing::info!("exporting traces to {ep}"); aintegra_api::otel::spawn(state.clone(), ep); }

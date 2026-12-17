@@ -65,9 +65,26 @@ public class GrpcBridge {
     private final ManagedChannel channel;
     private final String token;
 
-    /** @param target {@code host:port} of the gRPC bridge (plaintext; put it on a trusted network or behind a mesh) */
+    /**
+     * Plaintext unless {@code AINTEGRA_GRPC_TLS=true} or {@code AINTEGRA_GRPC_TLS_CA} (PEM file that signed the server certificate) is set.
+     * {@code AINTEGRA_GRPC_TLS_CERT} / {@code AINTEGRA_GRPC_TLS_KEY} present a client certificate for mutual TLS.
+     */
+    private static ManagedChannel channelFor(String target) {
+        java.util.Map<String, String> env = System.getenv();
+        NettyChannelBuilder b = NettyChannelBuilder.forTarget(target).maxInboundMessageSize(64 << 20);
+        String ca = env.get("AINTEGRA_GRPC_TLS_CA");
+        if (ca == null && !"true".equalsIgnoreCase(env.get("AINTEGRA_GRPC_TLS"))) return b.usePlaintext().build();
+        try {
+            io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder ssl = io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts.forClient();
+            if (ca != null) ssl.trustManager(new java.io.File(ca));
+            if (env.get("AINTEGRA_GRPC_TLS_CERT") != null) ssl.keyManager(new java.io.File(env.get("AINTEGRA_GRPC_TLS_CERT")), new java.io.File(env.get("AINTEGRA_GRPC_TLS_KEY")));
+            return b.sslContext(ssl.build()).build();
+        } catch (javax.net.ssl.SSLException e) { throw new IllegalStateException("gRPC TLS setup failed: " + e.getMessage(), e); }
+    }
+
+    /** @param target {@code host:port} of the gRPC bridge */
     public GrpcBridge(String target, String token) {
-        this.channel = NettyChannelBuilder.forTarget(target).usePlaintext().maxInboundMessageSize(64 << 20).build();
+        this.channel = channelFor(target);
         this.token = token;
     }
 

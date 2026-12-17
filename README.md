@@ -94,7 +94,10 @@ Row-level security (migration `0003_rls`) hides other tenants' rows and refuses 
 superuser and does not own the tables with `BYPASSRLS` (superusers bypass RLS).
 
 gRPC bridge: set `AINTEGRA_GRPC_ADDR` (e.g. `0.0.0.0:9090`) on the server and `AINTEGRA_GRPC_URL=host:9090` on the Camel runtime to use
-`aintegra.Bridge/Execute` instead of HTTP for agent calls (same tokens, via `authorization` metadata; plaintext, so keep it on a trusted network).
+`aintegra.Bridge/Execute` instead of HTTP for agent calls (same tokens, via `authorization` metadata).
+TLS: set `AINTEGRA_GRPC_TLS_CERT` and `AINTEGRA_GRPC_TLS_KEY` (PEM files) on the server, plus `AINTEGRA_GRPC_TLS_CLIENT_CA` to require client certificates; the runtime then needs
+`AINTEGRA_GRPC_TLS_CA` (PEM that signed the server certificate; or `AINTEGRA_GRPC_TLS=true` to use the system trust store) and, for mutual TLS, `AINTEGRA_GRPC_TLS_CERT` / `AINTEGRA_GRPC_TLS_KEY`.
+Without those the bridge is plaintext and logs a warning.
 
-Not done yet: JDBC drivers for other engines, per-request tenant selection inside a single instance. See
+Not done yet: JDBC drivers for other engines, per-request tenant selection inside a single instance, mutual TLS is untested. See
 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the progress log.
