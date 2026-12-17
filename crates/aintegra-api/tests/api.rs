@@ -282,3 +282,29 @@ async fn audit_records_who_did_it() {
     let a: Value = h(c.get(format!("{base}/v1/audit"))).send().await.unwrap().json().await.unwrap();
     assert_eq!((a["items"][0]["action"].clone(), a["items"][0]["actor"].clone()), (json!("variable.create"), json!("alice")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jwt_bearer_tokens_map_claims_to_roles() {
+    use jsonwebtoken::{encode, EncodingKey, Header};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let tok = |secret: &str, claims: serde_json::Value| encode(&Header::default(), &claims, &EncodingKey::from_secret(secret.as_bytes()).unwrap()).unwrap();
+    let mut st = AppState::new();
+    st.jwt = Some(std::sync::Arc::new(aintegra_api::jwt::Jwt::new(Some(b"jwt-secret".to_vec()), None, Some("https://idp.test".into()), Some("aintegra".into()))));
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let call = |m: reqwest::Method, path: &str, tok: String| { let r = c.request(m, format!("{base}{path}")).header("authorization", format!("Bearer {tok}")).header("content-type", "application/json").body("{}"); async move { r.send().await.unwrap().status().as_u16() } };
+    let ok = |extra: serde_json::Value| { let mut b = json!({"iss":"https://idp.test","aud":"aintegra","exp":now+600,"preferred_username":"maria"}); for (k, v) in extra.as_object().unwrap() { b[k] = v.clone(); } b };
+    let viewer = tok("jwt-secret", ok(json!({})));
+    let editor = tok("jwt-secret", ok(json!({"realm_access": {"roles": ["offline_access", "editor"]}})));
+    let admin = tok("jwt-secret", ok(json!({"roles": ["viewer", "admin"]})));
+    assert_eq!(call(reqwest::Method::GET, "/v1/workflows", viewer.clone()).await, 200);
+    assert_eq!(call(reqwest::Method::POST, "/v1/workflows", viewer).await, 403); // default role is viewer
+    assert_eq!(call(reqwest::Method::POST, "/v1/workflows", editor).await, 400); // Keycloak realm role editor may write
+    assert_eq!(call(reqwest::Method::GET, "/v1/audit", admin).await, 200);
+    // rejected: wrong signature, expired, wrong issuer, wrong audience, garbage
+    assert_eq!(call(reqwest::Method::GET, "/v1/workflows", tok("other", ok(json!({})))).await, 401);
+    assert_eq!(call(reqwest::Method::GET, "/v1/workflows", tok("jwt-secret", ok(json!({"exp": now - 3600})))).await, 401);
+    assert_eq!(call(reqwest::Method::GET, "/v1/workflows", tok("jwt-secret", ok(json!({"iss": "https://evil"})))).await, 401);
+    assert_eq!(call(reqwest::Method::GET, "/v1/workflows", tok("jwt-secret", ok(json!({"aud": "other"})))).await, 401);
+    assert_eq!(call(reqwest::Method::GET, "/v1/workflows", "a.b.c".into()).await, 401);
+}

@@ -1,5 +1,6 @@
 //! HTTP API: workflows & versions, variables, deployments, executions (+ SSE), webhook ingress.
 pub mod db;
+pub mod jwt;
 pub mod pg;
 pub mod scheduler;
 
@@ -26,7 +27,9 @@ use tokio::sync::broadcast::error::RecvError;
 pub struct AppState { pub engine: Engine, pub db: Arc<Db>, /// When set, `/v1/*` requires `Authorization: Bearer <token>` (or `?token=` for EventSource).
     pub api_token: Option<Arc<String>>,
     /// Extra tokens with roles: `AINTEGRA_TOKENS="name:role:token,…"`, role = admin | editor | viewer.
-    pub tokens: Arc<Vec<(String, Role, String)>> }
+    pub tokens: Arc<Vec<(String, Role, String)>>,
+    /// OIDC/JWT bearer validation (`AINTEGRA_JWT_SECRET` or `AINTEGRA_JWT_JWKS_URL`, optional issuer/audience).
+    pub jwt: Option<Arc<jwt::Jwt>> }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role { Viewer, Editor, Admin }
@@ -46,7 +49,7 @@ impl AppState {
         let mut reg = aintegra_agents::default_registry();
         reg.register(aintegra_catalog::ApiCatalogAgent(db.clone()));
         Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new),
-               tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()) }
+               tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()), jwt: jwt::Jwt::from_env() }
     }
 }
 impl Default for AppState { fn default() -> Self { Self::new() } }
@@ -508,7 +511,7 @@ async fn deployment_bundle(State(s): State<AppState>, Path(id): Path<String>) ->
 /// (webhooks carry their own trigger authentication). Roles: viewer = read-only, editor = may change
 /// workflows/catalogs/variables and run, admin = also reveal secrets, deploy and read the audit log.
 async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if s.api_token.is_none() && s.tokens.is_empty() { return next.run(req).await; }
+    if s.api_token.is_none() && s.tokens.is_empty() && s.jwt.is_none() { return next.run(req).await; }
     if !req.uri().path().starts_with("/v1/") { return next.run(req).await; }
     let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::to_owned);
     let query = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")).map(str::to_owned));
@@ -517,6 +520,7 @@ async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum
     let mut role = s.api_token.as_ref().filter(|t| eq(&given, t)).map(|_| Role::Admin);
     let mut actor = "api-token".to_string();
     for (name, r, t) in s.tokens.iter() { if eq(&given, t) && role.map_or(true, |x| *r > x) { role = Some(*r); actor = name.clone(); } }
+    if role.is_none() { if let Some(j) = &s.jwt { if let Some(id) = j.verify(&given).await { role = Some(id.role); actor = id.name; } } }
     let Some(role) = role else { return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid API token").into_response() };
     let path = req.uri().path();
     let read = req.method() == Method::GET || (req.method() == Method::POST && path.ends_with("/validate"));
