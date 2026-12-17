@@ -62,7 +62,7 @@ impl Agent for HttpRequest {
         let (label, desc) = match self.id { "webhook.out" => ("Webhook (outbound)", "Signed POST to a URL"), "api.http" => ("HTTP/S API call", "REST call with method, headers, query and body"), _ => ("HTTP/S request", "Direct HTTP call, no catalog") };
         AgentDescriptor::new(self.id, label, if self.id == "webhook.out" { "Connectors" } else { "API calls" }, desc).schema(json!({
             "type":"object","required":["url"],"properties":{"method":{"enum":["GET","POST","PUT","PATCH","DELETE"]},"url":{"type":"string"},
-            "headers":{"type":"object"},"query":{"type":"object"},"body":{},"timeout_ms":{"type":"integer"}}}))
+            "headers":{"type":"object"},"query":{"type":"object"},"body":{},"timeout_ms":{"type":"integer"},"secret":{"type":"string","description":"webhook.out: sign the body with HMAC-SHA256 in X-Signature"}}}))
     }
     fn validate(&self, c: &Value) -> Result<(), Vec<String>> { if c.get("url").is_none() { Err(vec!["`url` is required".into()]) } else { Ok(()) } }
     async fn execute(&self, ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
@@ -75,7 +75,21 @@ impl Agent for HttpRequest {
         let query = ctx.config.get("query").and_then(|v| v.as_object());
         let timeout = ctx.config.get("timeout_ms").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(15_000);
         ctx.info(format!("{method} {url}"));
-        let out = call(&client(), method, url, headers.as_ref(), query, ctx.config.get("body"), timeout).await?;
+        // `webhook.out` with a `secret` signs the exact body bytes: `X-Signature: sha256=<hmac>` (what our own webhook ingress verifies)
+        let mut body = ctx.config.get("body").cloned();
+        if self.id == "webhook.out" {
+            if let Some(secret) = ctx.cfg_str("secret").filter(|s| !s.is_empty()) {
+                use hmac::{Hmac, KeyInit, Mac};
+                let raw = match body.as_ref() { Some(Value::String(s)) => s.clone(), Some(Value::Null) | None => input.body.to_string(), Some(o) => o.to_string() };
+                let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).map_err(|e| AgentError::config(e.to_string()))?;
+                mac.update(raw.as_bytes());
+                let h = headers.get_or_insert_with(Default::default);
+                h.insert("x-signature".into(), json!(format!("sha256={}", hex::encode(mac.finalize().into_bytes()))));
+                h.entry("content-type").or_insert(json!("application/json"));
+                body = Some(Value::String(raw));
+            }
+        }
+        let out = call(&client(), method, url, headers.as_ref(), query, body.as_ref(), timeout).await?;
         let mut env = input.with_body(out["body"].clone());
         env.attributes.insert("http".into(), json!({"status": out["status"], "headers": out["headers"]}));
         Ok(env)
@@ -86,6 +100,28 @@ impl Agent for HttpRequest {
 mod tests {
     use super::*;
     use crate::testutil::ctx;
+
+    #[tokio::test]
+    async fn webhook_out_signs_the_exact_body() {
+        use hmac::{Hmac, KeyInit, Mac};
+        use std::sync::{Arc, Mutex};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(String::new())); let s2 = seen.clone();
+        tokio::spawn(async move { if let Ok((mut s, _)) = l.accept().await {
+            let mut buf = vec![0u8; 8192]; let mut n = 0;
+            loop { let k = s.read(&mut buf[n..]).await.unwrap_or(0); n += k; let t = String::from_utf8_lossy(&buf[..n]).to_string(); if let Some(h) = t.find("\r\n\r\n") { if n >= h + 4 + 7 || k == 0 { break; } } if k == 0 { break; } }
+            *s2.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok").await;
+        } });
+        HttpRequest { id: "webhook.out" }.execute(&ctx(json!({"url": format!("http://{addr}/h"), "secret": "s3cret", "body": {"a": 1}})), aintegra_core::Envelope::new("e", json!(null))).await.unwrap();
+        let req = seen.lock().unwrap().clone();
+        let body = req.split("\r\n\r\n").nth(1).unwrap();
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(b"s3cret").unwrap();
+        mac.update(body.as_bytes());
+        assert!(req.to_lowercase().contains(&format!("x-signature: sha256={}", hex::encode(mac.finalize().into_bytes()))), "{req}");
+        assert_eq!(body, r#"{"a":1}"#);
+    }
 
     #[test]
     fn traceparent_continues_or_starts_a_trace() {
