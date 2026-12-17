@@ -24,7 +24,19 @@ public class AIntegraProducer extends DefaultProducer {
             req.set("config", m.config(endpoint.getTask()));
             if (m.workflowId() != null) req.put("workflow_id", m.workflowId());
         }
-        JsonNode out = RuntimeBridge.bridge().execute(endpoint.getAgentType(), req);
+        int max = m == null ? 1 : m.maxAttempts(endpoint.getTask());
+        JsonNode out = null;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                out = RuntimeBridge.bridge().execute(endpoint.getAgentType(), req);
+                break;
+            } catch (Bridge.BridgeException e) {
+                // same rule as the Rust engine: only transient upstream failures are retried, with exponential backoff
+                boolean transientError = e.code.equals("UPSTREAM_ERROR") || e.code.equals("TIMEOUT") || e.code.equals("DB_CONNECT");
+                if (!transientError || attempt >= max) throw e;
+                Thread.sleep(m.backoffMs(endpoint.getTask()) * (1L << (attempt - 1)));
+            }
+        }
         ex.getMessage().setBody(Bridge.JSON.writeValueAsString(out.path("body")));
         ex.getMessage().setHeader(Exchange.CONTENT_TYPE, "application/json");
         JsonNode status = out.path("attributes").path("http").path("status");

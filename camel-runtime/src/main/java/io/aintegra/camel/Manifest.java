@@ -12,5 +12,7 @@ public final class Manifest {
     public static void load(File file) throws Exception { current = new Manifest(Bridge.JSON.readTree(file)); }
     public static Manifest get() { return current; }
     public JsonNode config(String task) { return doc.path("tasks").path(task == null ? "" : task).path("config"); }
+    public int maxAttempts(String task) { return Math.max(1, doc.path("tasks").path(task == null ? "" : task).path("retry").path("max_attempts").asInt(1)); }
+    public long backoffMs(String task) { return doc.path("tasks").path(task == null ? "" : task).path("retry").path("backoff_ms").asLong(200); }
     public String workflowId() { JsonNode n = doc.path("workflow_id"); return n.isMissingNode() || n.isNull() ? null : n.asText(); }
 }
