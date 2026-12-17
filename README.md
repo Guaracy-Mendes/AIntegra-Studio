@@ -1,4 +1,4 @@
-# AIntegra
+# AIntegra Studio
 
 Agentic integration platform (iPaaS). Every workflow task is an agent exchanging a canonical JSON envelope.
 
