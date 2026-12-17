@@ -30,7 +30,7 @@ sha2 = "0.11.3"
 hex = "0.4.3"
 mongodb = "3.11.0"
 futures-util = "0.3.34"
-rskafka = "0.6.0"
+rskafka = { version = "0.6.0", features = ["transport-tls"] }
 chrono = "0.4.46"
 rust_decimal = "1.43.0"
 ldap3 = { version = "0.12.1", default-features = false }
@@ -45,6 +45,8 @@ bytes = "1.12.2"
 http = "1.6.0"
 tokio-stream = "0.1.19"
 suppaftp = { version = "13.1.0", features = ["tokio-rustls-ring", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 rcgen = "0.14.12"

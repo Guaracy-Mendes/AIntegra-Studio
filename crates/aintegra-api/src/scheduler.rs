@@ -110,7 +110,7 @@ async fn poll_kafka(state: AppState, cfg: serde_json::Value, wf_id: String, doc:
     let offsets = KAFKA_OFFSETS.get_or_init(Default::default);
     let known = offsets.lock().unwrap().get(&dep_id).copied();
     let start = known.or(if cfg["from"].as_str() == Some("earliest") { Some(0) } else { None });
-    match aintegra_agents::kafka::poll(brokers, topic, partition, start, 50).await {
+    match aintegra_agents::kafka::poll(&cfg, brokers, topic, partition, start, 50).await {
         Ok((records, next)) => {
             offsets.lock().unwrap().insert(dep_id, next);
             for r in records {

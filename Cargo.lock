@@ -122,6 +122,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "rust_decimal",
+ "rustls",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -135,6 +136,7 @@ dependencies = [
  "tonic",
  "tonic-health",
  "tonic-reflection",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4273,9 +4275,11 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "rsasl",
+ "rustls",
  "snap",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "zstd",
 ]

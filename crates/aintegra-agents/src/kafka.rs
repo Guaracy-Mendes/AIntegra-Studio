@@ -10,6 +10,29 @@ use std::collections::BTreeMap;
 
 pub fn register(r: &mut Registry) { r.register(Produce).register(Consume); }
 
+/// Client with optional TLS (`tls: true`, built-in roots plus an optional `ca_cert` PEM) and SASL (`sasl_username` / `sasl_password`,
+/// mechanism `PLAIN` by default or `SCRAM-SHA-256` / `SCRAM-SHA-512`).
+async fn build_client(cfg: &Value, brokers: Vec<String>) -> Result<rskafka::client::Client, AgentError> {
+    use rskafka::client::SaslConfig;
+    let mut b = ClientBuilder::new(brokers);
+    if cfg.get("tls").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(pem) = cfg.get("ca_cert").and_then(|v| v.as_str()) {
+            use rustls::pki_types::{pem::PemObject, CertificateDer};
+            for c in CertificateDer::pem_slice_iter(pem.as_bytes()) { roots.add(c.map_err(|e| AgentError::config(format!("bad ca_cert: {e}")))?).map_err(|e| AgentError::config(format!("bad ca_cert: {e}")))?; }
+        }
+        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions()
+            .map_err(|e| AgentError::config(e.to_string()))?.with_root_certificates(roots).with_no_client_auth();
+        b = b.tls_config(std::sync::Arc::new(cfg));
+    }
+    if let Some(user) = cfg.get("sasl_username").and_then(|v| v.as_str()) {
+        let cred = rskafka::client::Credentials::new(user.to_string(), cfg.get("sasl_password").and_then(|v| v.as_str()).unwrap_or("").to_string());
+        b = b.sasl_config(match cfg.get("sasl_mechanism").and_then(|v| v.as_str()).unwrap_or("PLAIN") { "PLAIN" => SaslConfig::Plain(cred), "SCRAM-SHA-256" => SaslConfig::ScramSha256(cred), "SCRAM-SHA-512" => SaslConfig::ScramSha512(cred), m => return Err(AgentError::config(format!("unsupported sasl_mechanism `{m}`"))) });
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), b.build()).await.map_err(|_| AgentError::new("TIMEOUT", "Kafka connect timed out").retryable())?.map_err(net)
+}
+
 fn brokers(ctx: &AgentCtx) -> Result<Vec<String>, AgentError> {
     let b = ctx.require_str("brokers")?;
     Ok(b.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
@@ -20,8 +43,7 @@ fn partition(ctx: &AgentCtx) -> i32 { ctx.config.get("partition").and_then(|v| v
 /// Connects and (optionally) creates the topic first, so a fresh broker works without manual setup.
 async fn open(ctx: &AgentCtx) -> Result<rskafka::client::partition::PartitionClient, AgentError> {
     let topic = ctx.require_str("topic")?.to_string();
-    let c = tokio::time::timeout(std::time::Duration::from_secs(10), ClientBuilder::new(brokers(ctx)?).build()).await
-        .map_err(|_| AgentError::new("TIMEOUT", "Kafka connect timed out").retryable())?.map_err(net)?;
+    let c = build_client(&ctx.config, brokers(ctx)?).await?;
     if ctx.config.get("create_topic").and_then(|v| v.as_bool()).unwrap_or(true) {
         if let Ok(list) = c.list_topics().await { if !list.iter().any(|t| t.name == topic) {
             let _ = c.controller_client().map_err(net)?.create_topic(&topic, 1, 1, 5_000).await; // racing creators are fine
@@ -36,7 +58,7 @@ impl Agent for Produce {
     fn descriptor(&self) -> AgentDescriptor {
         AgentDescriptor::new("kafka.produce", "Kafka produce", "Connectors", "Publish a record to a topic").schema(json!({
             "type":"object","required":["brokers","topic"],"properties":{"brokers":{"type":"string","description":"host:port[,host:port]"},"topic":{"type":"string"},
-            "key":{"type":"string"},"value":{},"headers":{"type":"object"},"partition":{"type":"integer"},"create_topic":{"type":"boolean"}}}))
+            "key":{"type":"string"},"value":{},"headers":{"type":"object"},"partition":{"type":"integer"},"create_topic":{"type":"boolean"},"tls":{"type":"boolean"},"ca_cert":{"type":"string"},"sasl_username":{"type":"string"},"sasl_password":{"type":"string"},"sasl_mechanism":{"enum":["PLAIN","SCRAM-SHA-256","SCRAM-SHA-512"]}}}))
     }
     async fn execute(&self, ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
         let value = ctx.config.get("value").unwrap_or(&input.body);
@@ -51,8 +73,8 @@ impl Agent for Produce {
 }
 
 /// For triggers: read from `offset` (None = start at the end of the log) and return the records with the next offset.
-pub async fn poll(brokers: &str, topic: &str, partition: i32, offset: Option<i64>, max: usize) -> Result<(Vec<Value>, i64), AgentError> {
-    let c = ClientBuilder::new(brokers.split(',').map(|s| s.trim().to_string()).collect()).build().await.map_err(net)?;
+pub async fn poll(cfg: &Value, brokers: &str, topic: &str, partition: i32, offset: Option<i64>, max: usize) -> Result<(Vec<Value>, i64), AgentError> {
+    let c = build_client(cfg, brokers.split(',').map(|s| s.trim().to_string()).collect()).await?;
     let pc = c.partition_client(topic.to_string(), partition, UnknownTopicHandling::Retry).await.map_err(net)?;
     let Some(start) = offset else { return Ok((vec![], pc.get_offset(OffsetAt::Latest).await.map_err(net)?)) };
     let (recs, _) = pc.fetch_records(start, 1..1_048_576, 200).await.map_err(net)?;
@@ -113,6 +135,21 @@ mod tests {
         assert_eq!(c["next_offset"], 2);
         let again = Consume.execute(&ctx(json!({"brokers": b, "topic": topic, "offset": 2, "wait_ms": 100})), e()).await.unwrap().body;
         assert_eq!(again["records"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn sasl_plain_authentication() {
+        let Ok(b) = std::env::var("AINTEGRA_TEST_KAFKA_SASL") else { eprintln!("skipped: no AINTEGRA_TEST_KAFKA_SASL"); return };
+        let topic = format!("s-{}", aintegra_core::new_id("k"));
+        let e = || Envelope::new("e", json!(null));
+        let good = json!({"brokers": b, "topic": topic, "value": {"ok": true}, "sasl_username": "demo", "sasl_password": "demopass"});
+        assert_eq!(Produce.execute(&ctx(good.clone()), e()).await.unwrap().body["offset"], 0);
+        let mut read = good.clone(); read["offset"] = json!("earliest");
+        assert_eq!(Consume.execute(&ctx(read), e()).await.unwrap().body["records"][0]["value"], json!({"ok": true}));
+        let mut bad = good.clone(); bad["sasl_password"] = json!("wrong");
+        assert!(Produce.execute(&ctx(bad), e()).await.is_err());
+        let mut none = good; none.as_object_mut().unwrap().remove("sasl_username");
+        assert!(Produce.execute(&ctx(none), e()).await.is_err()); // the broker requires authentication
     }
 
     #[tokio::test]
