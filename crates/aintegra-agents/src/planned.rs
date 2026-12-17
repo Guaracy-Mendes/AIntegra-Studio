@@ -10,7 +10,7 @@ const PLANNED: &[(&str, &str, &str, bool)] = &[
     
     ("grpc", "gRPC", "Connectors", false), 
     
-    ("smpp", "SMPP", "Connectors", true), ("reactive", "Reactive Streams", "Connectors", false),
+    ("reactive", "Reactive Streams", "Connectors", false),
     
 ];
 

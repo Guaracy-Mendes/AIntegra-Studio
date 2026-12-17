@@ -17,6 +17,7 @@ pub mod rag;
 pub mod rabbit;
 pub mod webapis;
 pub mod redis_agent;
+pub mod smpp;
 pub mod sftp;
 
 use aintegra_agent_sdk::Registry;
@@ -35,6 +36,7 @@ pub fn default_registry() -> Registry {
     preset::register(&mut r);
     aws::register(&mut r);
     mongo::register(&mut r);
+    smpp::register(&mut r);
     jms::register(&mut r);
     sftp::register(&mut r);
     ldap::register(&mut r);
