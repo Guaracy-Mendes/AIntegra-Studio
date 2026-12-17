@@ -73,5 +73,10 @@ variables (secure values, audited reveal), deployments (version → environment,
 
 ## Status
 
-Phase 1 walking skeleton: engine, agents, API and tests are green; persistence (Postgres), catalog/OpenAPI import,
-Camel deployment and the React frontend are next (see the plan).
+Working today: the engine (control flow, retries, timeouts, mocks, schema checks), 60+ agent types, Postgres persistence, the
+API catalog, versioned publish and deploy, the Camel JVM runtime with an agent bridge, bearer, role and OIDC authentication, OTLP
+traces, the web designer with live executions and replay, and a Docker image. Connectors that talk to real servers are tested against
+real servers (Postgres, MySQL, MongoDB, Redis, RabbitMQ, Kafka, ActiveMQ, LDAP, SFTP, FTP); SMPP uses a stub SMSC.
+
+Not done yet: Kafka TLS/SASL, FTPS, gRPC over TLS, generic JDBC, Reactive Streams, multi-tenant RLS. See
+[docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) for the progress log.
