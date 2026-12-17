@@ -15,6 +15,7 @@ pub mod ldap;
 pub mod planned;
 pub mod preset;
 pub mod rag;
+pub mod reactive;
 pub mod rabbit;
 pub mod webapis;
 pub mod redis_agent;
@@ -37,6 +38,7 @@ pub fn default_registry() -> Registry {
     preset::register(&mut r);
     aws::register(&mut r);
     mongo::register(&mut r);
+    reactive::register(&mut r);
     grpc::register(&mut r);
     smpp::register(&mut r);
     jms::register(&mut r);
