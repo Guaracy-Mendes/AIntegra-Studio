@@ -269,4 +269,5 @@ Code + tests + docs; schema/OpenAPI updated; accessibility checked (UI); telemet
 | AI | `ai.llm`, `ai.embed`, `ai.agent` (tool-calling loop over other agents, step limit, masked) |
 | Connectors (real, tested) | HTTP, webhook.out, GraphQL, SOAP, PostgreSQL, PGVector, Redis, RabbitMQ publish/get |
 | Editor | Monaco bundled locally (offline) in a code window for script/condition/query |
-| Not started | RAG done (`ai.rag`); Camel runtime (JVM) + gRPC bridge, OIDC JWKS login (bearer JWT validation done), Kafka/SFTP/Mongo/Neo4j/etc. connectors (Elasticsearch, Stripe, Zendesk, ServiceNow, WhatsApp now done as REST presets), OpenTelemetry OTLP export done; |
+| Auth, observability, RAG, REST presets | JWT/OIDC bearer login with role claims, OTLP trace export, `traceparent` propagation, `ai.rag`, Ctrl+K palette, Elasticsearch/Stripe/Zendesk/ServiceNow/WhatsApp presets | Done |
+| Not started | Camel runtime (JVM) + gRPC bridge, Kafka/SFTP/Mongo/Neo4j/LDAP/Keycloak/JMS/cloud connectors (need real servers to test), JWKS integration test |
