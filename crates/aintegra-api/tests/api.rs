@@ -452,3 +452,29 @@ async fn failed_executions_post_alerts_to_the_workflow_webhook() {
     assert_eq!(a.len(), 1, "only the failing run alerts: {a:?}");
     assert!(a[0]["text"].as_str().unwrap().contains("\"Fragile\"") && a[0]["text"].as_str().unwrap().contains("failed"), "{a:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webhook_jwt_auth_requires_a_valid_token_and_exposes_the_user() {
+    use jsonwebtoken::{encode, EncodingKey, Header};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let tok = |secret: &str| encode(&Header::default(), &json!({"exp": now + 600, "preferred_username": "maria", "roles": ["admin"]}), &EncodingKey::from_secret(secret.as_bytes()).unwrap()).unwrap();
+    let mut st = AppState::new();
+    st.jwt = Some(std::sync::Arc::new(aintegra_api::jwt::Jwt::new(Some(b"s".to_vec()), None, None, None)));
+    let base = serve(app(st)).await;
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert("authorization", format!("Bearer {}", tok("s")).parse().unwrap());
+    let admin = reqwest::Client::builder().default_headers(h).build().unwrap();
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&admin, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"jwt hook","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.webhook","config":{"path":"/secure","method":"POST","auth":"jwt"}},
+        {"id":"r","type":"flow.respond","config":{"status":200,"body":{"user":"${header.x-aintegra-user}"}}}],"edges":[["t","r"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&admin, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&admin, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    let post = |t: Option<String>| { let mut r = c.post(format!("{base}/hooks/secure")).header("x-aintegra-user", "spoofed").body("{}"); if let Some(t) = t { r = r.header("authorization", format!("Bearer {t}")); } async move { let r = r.send().await.unwrap(); (r.status().as_u16(), r.text().await.unwrap()) } };
+    assert_eq!(post(None).await.0, 401);
+    assert_eq!(post(Some(tok("wrong"))).await.0, 401);
+    let (st, body) = post(Some(tok("s"))).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("maria"), "{body}");
+}

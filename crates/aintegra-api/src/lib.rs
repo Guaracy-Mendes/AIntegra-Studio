@@ -400,9 +400,18 @@ async fn ingress(State(s): State<AppState>, method: Method, Path(path): Path<Str
             None => return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "CONFIG_ERROR", "webhook secret cannot be resolved").into_response(),
         }
     }
+    // `auth: "jwt"`: the caller must present a bearer token that the configured OIDC provider vouches for
+    let mut jwt_user: Option<String> = None;
+    if serde_json::from_value::<Workflow>(doc.clone()).ok().and_then(|w| w.trigger().and_then(|t| t.config.get("auth").and_then(|v| v.as_str()).map(|a| a == "jwt"))).unwrap_or(false) {
+        let Some(j) = &s.jwt else { return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "CONFIG_ERROR", "this webhook requires JWT auth but no AINTEGRA_JWT_* settings are configured").into_response() };
+        let tok = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+        match j.verify(tok).await { Some(id) => jwt_user = Some(id.name), None => return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid bearer token").into_response() }
+    }
     let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let payload = if body.is_empty() { Value::Null } else if ct.contains("json") { serde_json::from_slice(&body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into())) } else { Value::String(String::from_utf8_lossy(&body).into()) };
-    let hdrs: Map<String, Value> = headers.iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), json!(v)))).collect();
+    let mut hdrs: Map<String, Value> = headers.iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), json!(v)))).collect();
+    hdrs.remove("x-aintegra-user"); // never trust a caller-supplied identity
+    if let Some(u) = jwt_user { hdrs.insert("x-aintegra-user".into(), json!(u)); }
     let req = match request(&s, &dep.workflow_id, &doc, dep.version, &dep.env, "webhook", payload, hdrs, false) { Ok(r) => r, Err(e) => return e.into_response() };
     let sync = req.workflow.mode == aintegra_engine::Mode::Sync;
     let started = s.engine.start(req);
