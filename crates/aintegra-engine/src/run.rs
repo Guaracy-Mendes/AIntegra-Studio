@@ -150,6 +150,9 @@ impl Engine {
     }
 
     /// Create the execution record, spawn the run and return immediately.
+    /// Executions currently in flight.
+    pub fn running(&self) -> usize { self.cancels.lock().unwrap().len() }
+
     pub fn start(&self, req: RunRequest) -> Started {
         let exec_id = new_id("exec");
         let (tx, rx) = watch::channel(false);

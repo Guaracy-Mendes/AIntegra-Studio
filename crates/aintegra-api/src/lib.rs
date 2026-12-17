@@ -31,7 +31,9 @@ pub struct AppState { pub engine: Engine, pub db: Arc<Db>, /// When set, `/v1/*`
     /// Extra tokens with roles: `AINTEGRA_TOKENS="name:role:token,…"`, role = admin | editor | viewer.
     pub tokens: Arc<Vec<(String, Role, String)>>,
     /// OIDC/JWT bearer validation (`AINTEGRA_JWT_SECRET` or `AINTEGRA_JWT_JWKS_URL`, optional issuer/audience).
-    pub jwt: Option<Arc<jwt::Jwt>> }
+    pub jwt: Option<Arc<jwt::Jwt>>,
+    /// `AINTEGRA_MAX_RUNNING`: webhook calls get `429` while this many executions are in flight.
+    pub max_running: Option<usize> }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role { Viewer, Editor, Admin }
@@ -56,7 +58,7 @@ impl AppState {
         }
         reg.register(aintegra_catalog::ApiCatalogAgent(db.clone()));
         Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new),
-               tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()), jwt: jwt::Jwt::from_env() }
+               tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()), jwt: jwt::Jwt::from_env(), max_running: std::env::var("AINTEGRA_MAX_RUNNING").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0) }
     }
 }
 impl Default for AppState { fn default() -> Self { Self::new() } }
@@ -428,6 +430,11 @@ async fn ingress(State(s): State<AppState>, method: Method, Path(path): Path<Str
         })
     };
     let Some((dep, doc)) = found else { return ApiError::not_found("webhook route").into_response(); };
+    if let Some(max) = s.max_running { if s.engine.running() >= max {
+        let mut r = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "OVERLOADED", format!("{max} executions are already running; retry shortly")).into_response();
+        r.headers_mut().insert("retry-after", "1".parse().unwrap());
+        return r;
+    } }
     // optional trigger authentication: `secret` (literal or `${secret.name}`) via header or HMAC signature
     let cfg_secret = serde_json::from_value::<Workflow>(doc.clone()).ok().and_then(|w| w.trigger().and_then(|t| t.config.get("secret").and_then(|v| v.as_str()).map(String::from))).filter(|x| !x.is_empty());
     if let Some(raw) = cfg_secret {
@@ -634,6 +641,7 @@ async fn metrics(State(s): State<AppState>) -> impl IntoResponse {
     for ((w, st), (n, _)) in &by { out += &format!("aintegra_executions_total{{workflow=\"{}\",status=\"{st}\"}} {n}\n", esc(w)); }
     out += "# HELP aintegra_execution_duration_ms_sum Total execution time in milliseconds.\n# TYPE aintegra_execution_duration_ms_sum counter\n";
     for ((w, st), (_, ms)) in &by { out += &format!("aintegra_execution_duration_ms_sum{{workflow=\"{}\",status=\"{st}\"}} {ms}\n", esc(w)); }
+    out += &format!("# TYPE aintegra_running_executions gauge\naintegra_running_executions {}\n", s.engine.running());
     let g = s.db.inner.read().unwrap();
     out += &format!("# TYPE aintegra_workflows gauge\naintegra_workflows {}\n# TYPE aintegra_active_deployments gauge\naintegra_active_deployments {}\n", g.workflows.len(), g.deployments.iter().filter(|d| d.status == "active").count());
     ([("content-type", "text/plain; version=0.0.4")], out)

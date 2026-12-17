@@ -540,3 +540,23 @@ async fn environment_variables_override_globals() {
     let r = c.post(format!("{base}/hooks/envs")).body("{}").send().await.unwrap().text().await.unwrap();
     assert!(r.contains("prod-host"), "{r}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webhooks_get_429_when_too_many_executions_are_running() {
+    let mut st = AppState::new();
+    st.max_running = Some(1);
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"slow","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.webhook","config":{"path":"/slow","method":"POST"}},{"id":"d","type":"flow.delay","config":{"ms":800}},{"id":"r","type":"flow.respond","config":{"status":200,"body":"done"}}],"edges":[["t","d"],["d","r"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    let first = { let (c, b) = (c.clone(), base.clone()); tokio::spawn(async move { c.post(format!("{b}/hooks/slow")).body("{}").send().await.unwrap().status().as_u16() }) };
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let r = c.post(format!("{base}/hooks/slow")).body("{}").send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers().get("retry-after").map(|v| v.to_str().unwrap().to_string())), (429, Some("1".into())));
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(c.post(format!("{base}/hooks/slow")).body("{}").send().await.unwrap().status().as_u16(), 200); // capacity is free again
+    assert!(c.get(format!("{base}/metrics")).send().await.unwrap().text().await.unwrap().contains("aintegra_running_executions 0"));
+}
