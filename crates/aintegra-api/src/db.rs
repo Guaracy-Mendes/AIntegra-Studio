@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::RwLock};
+use std::{collections::HashMap, sync::{Arc, RwLock}};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Version { pub version: u32, pub hash: String, pub published_at: DateTime<Utc>, pub note: String, pub doc: Value }
@@ -34,8 +34,21 @@ pub struct Audit { pub ts: DateTime<Utc>, pub action: String, pub target: String
 #[derive(Debug, Clone, Serialize)]
 pub struct CatVersion { pub version: u32, pub uploaded_at: DateTime<Utc>, pub hash: String, pub catalog: aintegra_catalog::Catalog }
 
+/// Durability hook for metadata; called with the lock held, so implementations must not block.
+pub trait MetaStore: Send + Sync {
+    fn workflow(&self, w: &WorkflowRec);
+    fn workflow_deleted(&self, id: &str);
+    fn variable(&self, v: &Variable);
+    fn variable_deleted(&self, id: &str);
+    /// Rows to upsert in order (superseded rows first, so the one-active-per-env index holds).
+    fn deployments(&self, d: &[Deployment]);
+    fn audit(&self, a: &Audit);
+    fn catalog(&self, id: &str, v: &CatVersion);
+}
+
 #[derive(Default)]
 pub struct Inner {
+    pub meta: Option<Arc<dyn MetaStore>>,
     pub catalogs: Vec<(String, Vec<CatVersion>)>,
     pub order: Vec<String>,
     pub workflows: HashMap<String, WorkflowRec>,
@@ -64,7 +77,9 @@ pub fn content_hash(v: &Value) -> String {
 
 impl Inner {
     pub fn audit(&mut self, action: &str, target: &str) {
-        self.audit.push(Audit { ts: Utc::now(), action: action.into(), target: target.into(), actor: "local-admin".into() });
+        let a = Audit { ts: Utc::now(), action: action.into(), target: target.into(), actor: "local-admin".into() };
+        if let Some(m) = &self.meta { m.audit(&a); }
+        self.audit.push(a);
     }
 }
 

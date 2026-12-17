@@ -28,6 +28,17 @@ Quick try:
     curl -XPOST localhost:8080/v1/workflows/<id>/run -H 'content-type: application/json' -d '{"body":{"name":"Ana"}}'
     curl -N localhost:8080/v1/executions/<exec_id>/stream
 
+## Persistence
+
+Without `DATABASE_URL` everything is in memory. With it, the API applies `db/migrations` on start, writes every change
+through an ordered background writer, and restores workflows, versions, variables, deployments, catalogs and recent
+executions (with tasks and logs) on boot. Secure variables are AES-256-GCM encrypted (`AINTEGRA_MASTER_KEY`, or a
+generated `.aintegra-master.key` — back it up).
+
+    docker compose up -d postgres        # or: podman run -p 5432:5432 -e POSTGRES_USER=aintegra -e POSTGRES_PASSWORD=aintegra -e POSTGRES_DB=aintegra pgvector/pgvector:pg17
+    DATABASE_URL=postgres://aintegra:aintegra@localhost:5432/aintegra cargo run -p aintegra-api
+    AINTEGRA_TEST_DATABASE_URL=postgres://aintegra:aintegra@localhost:5432/aintegra cargo test -p aintegra-api --test pg
+
 ## Web UI
 
     cd web && npm install && npm run build      # then the API serves web/dist at http://127.0.0.1:8080/

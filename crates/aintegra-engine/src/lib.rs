@@ -8,4 +8,4 @@ pub mod store;
 pub use events::EventHub;
 pub use model::{Edge, Issue, MockCfg, Mode, Node, RetryPolicy, Workflow};
 pub use run::{Engine, ExecutionOutcome, RunRequest, Started};
-pub use store::{ExecStatus, Execution, RunStore, TaskRun, TaskStatus};
+pub use store::{ExecStatus, Execution, Persist, RunStore, TaskRun, TaskStatus};

@@ -39,3 +39,4 @@ next-env.d.ts
 target/
 node_modules/
 web/dist/
+.aintegra-master.key

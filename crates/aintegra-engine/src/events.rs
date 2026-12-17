@@ -4,7 +4,8 @@
 use aintegra_core::{EventKind, ExecEvent, Level};
 use chrono::Utc;
 use serde_json::Value;
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, sync::{Arc, Mutex, RwLock}};
+use crate::store::Persist;
 use tokio::sync::broadcast;
 
 struct ExecLog { events: Vec<ExecEvent>, tx: broadcast::Sender<ExecEvent> }
@@ -13,12 +14,21 @@ pub struct EventHub {
     logs: Mutex<HashMap<String, ExecLog>>,
     /// Execution status transitions for the live executions list.
     pub exec_tx: broadcast::Sender<Value>,
+    persist: RwLock<Option<Arc<dyn Persist>>>,
 }
 
 impl Default for EventHub { fn default() -> Self { Self::new() } }
 
 impl EventHub {
-    pub fn new() -> Self { Self { logs: Mutex::new(HashMap::new()), exec_tx: broadcast::channel(1024).0 } }
+    pub fn new() -> Self { Self { logs: Mutex::new(HashMap::new()), exec_tx: broadcast::channel(1024).0, persist: RwLock::new(None) } }
+
+    pub fn set_persist(&self, p: Arc<dyn Persist>) { *self.persist.write().unwrap() = Some(p); }
+
+    /// Load persisted events (ordered by seq) without re-persisting or broadcasting.
+    pub fn restore(&self, execution_id: &str, events: Vec<ExecEvent>) {
+        let mut g = self.logs.lock().unwrap();
+        g.insert(execution_id.to_string(), ExecLog { events, tx: broadcast::channel(16).0 });
+    }
 
     pub fn append(&self, execution_id: &str, task_run_id: Option<String>, task_id: Option<String>, level: Level, kind: EventKind, data: Value) -> ExecEvent {
         let mut g = self.logs.lock().unwrap();
@@ -26,6 +36,8 @@ impl EventHub {
         let ev = ExecEvent { execution_id: execution_id.to_string(), seq: log.events.len() as u64 + 1, ts: Utc::now(), task_run_id, task_id, level, kind, data };
         log.events.push(ev.clone());
         let _ = log.tx.send(ev.clone());
+        drop(g);
+        if let Some(p) = self.persist.read().unwrap().as_ref() { p.event(&ev); }
         ev
     }
 

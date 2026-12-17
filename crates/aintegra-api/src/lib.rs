@@ -1,5 +1,6 @@
 //! HTTP API: workflows & versions, variables, deployments, executions (+ SSE), webhook ingress.
 pub mod db;
+pub mod pg;
 
 use aintegra_core::{Envelope, EventKind, ExecEvent};
 use aintegra_engine::{Engine, ExecStatus, RunRequest, Workflow};
@@ -112,6 +113,7 @@ async fn create_workflow(State(s): State<AppState>, Json(mut doc): Json<Value>) 
     let desc = doc.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let rec = WorkflowRec { id: id.clone(), name, description: desc, draft: doc, updated_at: Utc::now(), versions: vec![] };
     let out = json!({"summary": rec_summary(&rec), "draft": rec.draft});
+    if let Some(m) = &g.meta { m.workflow(&rec); }
     g.order.push(id.clone());
     g.workflows.insert(id, rec);
     Ok((StatusCode::CREATED, Json(out)))
@@ -131,12 +133,15 @@ async fn update_workflow(State(s): State<AppState>, Path(id): Path<String>, Json
     if let Some(n) = doc.get("name").and_then(|v| v.as_str()) { r.name = n.to_string(); }
     r.draft = doc;
     r.updated_at = Utc::now();
-    Ok(Json(rec_summary(r)))
+    let (out, rec) = (rec_summary(r), r.clone());
+    if let Some(m) = &g.meta { m.workflow(&rec); }
+    Ok(Json(out))
 }
 
 async fn delete_workflow(State(s): State<AppState>, Path(id): Path<String>) -> R<StatusCode> {
     let mut g = s.db.inner.write().unwrap();
     g.workflows.remove(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    if let Some(m) = &g.meta { m.workflow_deleted(&id); }
     g.order.retain(|x| x != &id);
     g.deployments.retain(|d| d.workflow_id != id);
     Ok(StatusCode::NO_CONTENT)
@@ -165,6 +170,8 @@ async fn publish_workflow(State(s): State<AppState>, Path(id): Path<String>, bod
     }
     let version = r.versions.last().map(|v| v.version + 1).unwrap_or(1);
     r.versions.push(Version { version, hash: hash.clone(), published_at: Utc::now(), note, doc: r.draft.clone() });
+    let rec = r.clone();
+    if let Some(m) = &g.meta { m.workflow(&rec); }
     g.audit("workflow.publish", &format!("{id}@v{version}"));
     Ok((StatusCode::CREATED, Json(json!({"version": version, "hash": hash, "unchanged": false}))))
 }
@@ -197,6 +204,7 @@ async fn create_var(State(s): State<AppState>, Json(mut v): Json<Variable>) -> R
     if g.variables.iter().any(|x| x.name == v.name && x.scope == v.scope) { return Err(ApiError::new(StatusCode::CONFLICT, "CONFLICT", "a variable with this name already exists in this scope")); }
     v.id = aintegra_core::new_id("var"); v.updated_at = Some(Utc::now());
     let out = mask_var(&v);
+    if let Some(m) = &g.meta { m.variable(&v); }
     g.audit("variable.create", &v.name);
     g.variables.push(v);
     Ok((StatusCode::CREATED, Json(out)))
@@ -208,7 +216,8 @@ async fn update_var(State(s): State<AppState>, Path(id): Path<String>, Json(p): 
     if let Some(x) = p.get("description").and_then(|x| x.as_str()) { v.description = x.into(); }
     if let Some(x) = p.get("secure").and_then(|x| x.as_bool()) { v.secure = x; }
     v.updated_at = Some(Utc::now());
-    let out = mask_var(v); let name = v.name.clone();
+    let out = mask_var(v); let name = v.name.clone(); let vv = v.clone();
+    if let Some(m) = &g.meta { m.variable(&vv); }
     g.audit("variable.update", &name);
     Ok(Json(out))
 }
@@ -216,6 +225,7 @@ async fn delete_var(State(s): State<AppState>, Path(id): Path<String>) -> R<Stat
     let mut g = s.db.inner.write().unwrap();
     let n = g.variables.len(); g.variables.retain(|v| v.id != id);
     if g.variables.len() == n { return Err(ApiError::not_found("variable")); }
+    if let Some(m) = &g.meta { m.variable_deleted(&id); }
     g.audit("variable.delete", &id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -298,6 +308,9 @@ async fn deploy(State(s): State<AppState>, Path(id): Path<String>, Json(q): Json
     let out = serde_json::to_value(&d).unwrap();
     g.audit("workflow.deploy", &format!("{id}@v{} → {}", q.version, q.env));
     g.deployments.push(d);
+    let mut rows: Vec<Deployment> = g.deployments.iter().filter(|x| x.workflow_id == id && x.env == q.env && x.status != "active").cloned().collect();
+    rows.extend(g.deployments.iter().filter(|x| x.workflow_id == id && x.env == q.env && x.status == "active").cloned());
+    if let Some(m) = &g.meta { m.deployments(&rows); }
     Ok((StatusCode::CREATED, Json(out)))
 }
 async fn list_deployments(State(s): State<AppState>) -> Json<Value> { Json(json!({"items": s.db.inner.read().unwrap().deployments.iter().rev().collect::<Vec<_>>()})) }
@@ -411,6 +424,8 @@ async fn upload_catalog(State(s): State<AppState>, Json(q): Json<UploadReq>) -> 
     let diff = vs.last().map(|p| aintegra_catalog::diff_catalogs(&p.catalog, &cat));
     let version = vs.last().map(|v| v.version + 1).unwrap_or(1);
     vs.push(CatVersion { version, uploaded_at: Utc::now(), hash, catalog: cat });
+    let cv = vs.last().cloned().unwrap();
+    if let Some(m) = &g.meta { m.catalog(&id, &cv); }
     g.audit("catalog.upload", &format!("{id}@v{version}"));
     Ok((StatusCode::CREATED, Json(json!({"id": id, "version": version, "unchanged": false, "diff": diff}))))
 }

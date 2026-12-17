@@ -4,7 +4,14 @@ use aintegra_core::ErrorShape;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, sync::RwLock};
+use std::{collections::HashMap, sync::{Arc, RwLock}};
+
+/// Durability hook: called (non-blocking) with the latest state after every change.
+pub trait Persist: Send + Sync {
+    fn exec(&self, e: &Execution);
+    fn task(&self, t: &TaskRun);
+    fn event(&self, e: &aintegra_core::ExecEvent);
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -60,13 +67,17 @@ pub struct TaskRun {
 struct Inner { order: Vec<String>, execs: HashMap<String, Execution>, tasks: HashMap<String, Vec<TaskRun>> }
 
 #[derive(Default)]
-pub struct RunStore { inner: RwLock<Inner> }
+pub struct RunStore { inner: RwLock<Inner>, persist: RwLock<Option<Arc<dyn Persist>>> }
 
 impl RunStore {
     pub fn new() -> Self { Self::default() }
-    pub fn put_exec(&self, e: Execution) { let mut g = self.inner.write().unwrap(); if !g.execs.contains_key(&e.id) { g.order.push(e.id.clone()); } g.execs.insert(e.id.clone(), e); }
+    pub fn set_persist(&self, p: Arc<dyn Persist>) { *self.persist.write().unwrap() = Some(p); }
+    fn p(&self) -> Option<Arc<dyn Persist>> { self.persist.read().unwrap().clone() }
+    /// Load previously persisted state without writing it back.
+    pub fn restore(&self, e: Execution, tasks: Vec<TaskRun>) { let id = e.id.clone(); let mut g = self.inner.write().unwrap(); g.order.push(id.clone()); g.execs.insert(id.clone(), e); g.tasks.insert(id, tasks); }
+    pub fn put_exec(&self, e: Execution) { if let Some(p) = self.p() { p.exec(&e); } let mut g = self.inner.write().unwrap(); if !g.execs.contains_key(&e.id) { g.order.push(e.id.clone()); } g.execs.insert(e.id.clone(), e); }
     pub fn update_exec(&self, id: &str, f: impl FnOnce(&mut Execution)) -> Option<Execution> {
-        let mut g = self.inner.write().unwrap(); let e = g.execs.get_mut(id)?; f(e); Some(e.clone())
+        let r = { let mut g = self.inner.write().unwrap(); let e = g.execs.get_mut(id)?; f(e); e.clone() }; if let Some(p) = self.p() { p.exec(&r); } Some(r)
     }
     pub fn get_exec(&self, id: &str) -> Option<Execution> { self.inner.read().unwrap().execs.get(id).cloned() }
     /// Newest first.
@@ -74,9 +85,10 @@ impl RunStore {
         let g = self.inner.read().unwrap();
         g.order.iter().rev().filter_map(|id| g.execs.get(id)).filter(|e| f(e)).take(limit).cloned().collect()
     }
-    pub fn put_task(&self, t: TaskRun) { self.inner.write().unwrap().tasks.entry(t.execution_id.clone()).or_default().push(t); }
+    pub fn put_task(&self, t: TaskRun) { if let Some(p) = self.p() { p.task(&t); } self.inner.write().unwrap().tasks.entry(t.execution_id.clone()).or_default().push(t); }
     pub fn update_task(&self, exec_id: &str, id: &str, f: impl FnOnce(&mut TaskRun)) {
-        if let Some(t) = self.inner.write().unwrap().tasks.get_mut(exec_id).and_then(|v| v.iter_mut().find(|t| t.id == id)) { f(t); }
+        let r = { let mut g = self.inner.write().unwrap(); g.tasks.get_mut(exec_id).and_then(|v| v.iter_mut().find(|t| t.id == id)).map(|t| { f(t); t.clone() }) };
+        if let (Some(t), Some(p)) = (r, self.p()) { p.task(&t); }
     }
     pub fn tasks(&self, exec_id: &str) -> Vec<TaskRun> { self.inner.read().unwrap().tasks.get(exec_id).cloned().unwrap_or_default() }
 }

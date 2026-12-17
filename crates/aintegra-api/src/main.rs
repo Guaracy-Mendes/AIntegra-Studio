@@ -6,7 +6,16 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into())).init();
     let addr = std::env::var("AINTEGRA_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    let mut router = app(AppState::new());
+    let state = AppState::new();
+    // Durable mode when DATABASE_URL is set; otherwise everything lives in memory.
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        let pg = aintegra_api::pg::Pg::connect(&url, aintegra_api::pg::Crypto::from_env()?).await?;
+        pg.attach(&state).await?;
+        tracing::info!("persistence: PostgreSQL");
+    } else {
+        tracing::warn!("DATABASE_URL not set: running in memory, data is lost on restart");
+    }
+    let mut router = app(state);
     // Serve the built web UI (no external assets) when present.
     let web = std::env::var("AINTEGRA_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
     if std::path::Path::new(&web).join("index.html").exists() {
