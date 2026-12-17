@@ -308,3 +308,25 @@ async fn jwt_bearer_tokens_map_claims_to_roles() {
     assert_eq!(call(reqwest::Method::GET, "/v1/workflows", tok("jwt-secret", ok(json!({"aud": "other"})))).await, 401);
     assert_eq!(call(reqwest::Method::GET, "/v1/workflows", "a.b.c".into()).await, 401);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_executions_are_exported_as_otlp_traces() {
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let g2 = got.clone();
+    let collector = serve(axum::Router::new().route("/v1/traces", axum::routing::post(move |axum::Json(b): axum::Json<Value>| { let g = g2.clone(); async move { g.lock().unwrap().push(b); } }))).await;
+    let st = AppState::new();
+    aintegra_api::otel::spawn(st.clone(), collector);
+    let base = serve(app(st)).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"Traced","nodes":[{"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"mapping":{"a":1}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"body":{}})).await;
+    for _ in 0..40 { if !got.lock().unwrap().is_empty() { break; } tokio::time::sleep(std::time::Duration::from_millis(50)).await; }
+    let b = got.lock().unwrap()[0].clone();
+    let spans = b["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().unwrap().clone();
+    assert_eq!(spans.len(), 3, "root + 2 tasks: {spans:?}");
+    let root = &spans[0];
+    assert_eq!(root["name"], "execution Traced");
+    assert!(spans[1..].iter().all(|s| s["traceId"] == root["traceId"] && s["parentSpanId"] == root["spanId"]));
+    assert_eq!(root["traceId"].as_str().unwrap().len(), 32);
+}

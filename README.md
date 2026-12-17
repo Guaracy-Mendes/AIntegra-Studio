@@ -52,6 +52,7 @@ On SIGTERM/Ctrl-C the server drains the database writer before exiting.
 Set `AINTEGRA_API_TOKEN` (admin) to require `Authorization: Bearer <token>` on `/v1/*` (the UI asks for it once). Webhook ingress
 (`/hooks/*`) and `/healthz` stay open; webhooks are expected to carry their own authentication.
 - **OIDC / JWT login:** set `AINTEGRA_JWT_JWKS_URL` (RS256/ES256 keys from Keycloak, Auth0, Entra ID…) or `AINTEGRA_JWT_SECRET` (HS256), plus optional `AINTEGRA_JWT_ISSUER` and `AINTEGRA_JWT_AUDIENCE`. Bearer JWTs are verified locally. The role comes from the `aintegra_role`, `role` or `roles` claim (or Keycloak's `realm_access.roles`): `admin`, `editor` or `viewer` (default `viewer`). The audit log records `preferred_username`.
+- **OpenTelemetry:** set `OTEL_EXPORTER_OTLP_ENDPOINT` (for example `http://localhost:4318`) and every finished execution is exported to `/v1/traces` as one trace, with a span per task. HTTP agents also forward a W3C `traceparent` header.
 
 ## Web UI
 

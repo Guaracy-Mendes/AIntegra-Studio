@@ -1,6 +1,7 @@
 //! HTTP API: workflows & versions, variables, deployments, executions (+ SSE), webhook ingress.
 pub mod db;
 pub mod jwt;
+pub mod otel;
 pub mod pg;
 pub mod scheduler;
 
