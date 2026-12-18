@@ -4,3 +4,9 @@ web/dist
 camel-runtime/target
 .git
 .aintegra-master.key
+aintegra-master.key
+aintegra-api.token
+aintegra.env
+.env
+backups
+bundles

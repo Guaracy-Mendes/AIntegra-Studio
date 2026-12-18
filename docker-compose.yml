@@ -14,8 +14,12 @@ services:
     depends_on: { postgres: { condition: service_healthy } }
     environment:
       DATABASE_URL: postgres://aintegra:aintegra@postgres:5432/aintegra
-      AINTEGRA_MASTER_KEY: ${AINTEGRA_MASTER_KEY:?set AINTEGRA_MASTER_KEY to a long random secret, e.g. openssl rand -base64 32}
+      # Put AINTEGRA_MASTER_KEY in .env (see docs/RUNBOOK.md). When it is empty the app generates a key into the
+      # `appkey` volume instead: back that volume up, secure values cannot be decrypted without it.
+      AINTEGRA_MASTER_KEY: ${AINTEGRA_MASTER_KEY:-}
       AINTEGRA_API_TOKEN: ${AINTEGRA_API_TOKEN:-}
+    volumes:
+      - appkey:/var/lib/aintegra
     ports: ["8080:8080"]
   # Optional local LLM (OpenAI-compatible endpoint at :11434/v1)
   ollama:
@@ -23,4 +27,4 @@ services:
     profiles: ["llm"]
     ports: ["11434:11434"]
     volumes: [ollama:/root/.ollama]
-volumes: { pgdata: {}, ollama: {} }
+volumes: { pgdata: {}, appkey: {}, ollama: {} }

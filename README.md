@@ -57,7 +57,7 @@ Set `AINTEGRA_API_TOKEN` (admin) to require `Authorization: Bearer <token>` on `
 
 ## Docker
 
-`docker build -t aintegra-studio .` builds one image with the API and the web UI (`/healthz` is the container health check). With compose: `AINTEGRA_MASTER_KEY=$(openssl rand -base64 32) docker compose --profile app up --build` starts Postgres and the app on port 8080. Keep the master key: secure variables cannot be decrypted without it.
+`docker build -t aintegra-studio .` builds one image with the API and the web UI (`/healthz` is the container health check). With compose: `AINTEGRA_MASTER_KEY=$(openssl rand -base64 32) docker compose --profile app up --build` starts Postgres and the app on port 8080. Keep the master key: secure variables cannot be decrypted without it. Without `AINTEGRA_MASTER_KEY` the container generates one into the `appkey` volume (`/var/lib/aintegra`). Step-by-step local deployment, backups and troubleshooting: [docs/RUNBOOK.md](docs/RUNBOOK.md).
 
 ## Camel runtime
 

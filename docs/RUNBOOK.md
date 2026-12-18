@@ -58,7 +58,7 @@ Install what your path needs. Versions are the ones the project is built and tes
 | podman 4+ or Docker 24+ (with compose) | any recent | PostgreSQL; Path A | `podman --version` or `docker compose version` |
 | git | any | getting the code | `git --version` |
 | curl, openssl | any | checks, key generation | `curl --version`, `openssl version` |
-| Rust toolchain (`rustup`) | stable 1.85 or newer | Path B: building the server | `cargo --version` |
+| Rust toolchain (`rustup`) | current stable (tested with 1.96) | Path B: building the server | `cargo --version` |
 | C compiler, `pkg-config`, `cmake` | system packages | Path B: native dependencies (`build-essential pkg-config cmake` on Debian/Ubuntu) | `cc --version` |
 | Node.js | 20 or newer (22 LTS recommended) | Path B: building the web UI | `node --version` |
 | Java JDK | 21 | Camel runtime (section 8) | `java -version` |
@@ -116,7 +116,9 @@ chmod 600 .env
 TOKEN=$(grep ^AINTEGRA_API_TOKEN= .env | cut -d= -f2)    # used by the checks below
 ```
 
-`.env`, `aintegra-master.key`, `aintegra.env`, `backups/` and `bundles/` are in `.gitignore`.
+`.env`, `aintegra-master.key`, `aintegra.env`, `backups/` and `bundles/` are in `.gitignore`. If you leave `AINTEGRA_MASTER_KEY` out,
+the app generates a key into the `appkey` volume on first start (the log warns `generated a new master key`); then that volume is what
+you must back up.
 
 **4.3 Build and start PostgreSQL and the app:**
 
@@ -433,7 +435,9 @@ podman exec aintegra-pg pg_dump -U aintegra -Fc aintegra > backups/aintegra-$(da
 ls -lh backups/        # check: the file is not empty
 ```
 
-Keep `aintegra-master.key` (or the value of `AINTEGRA_MASTER_KEY`, or the `.aintegra-master.key` file) in a separate safe place.
+Keep `aintegra-master.key` (or the value of `AINTEGRA_MASTER_KEY`, or the generated key file: `.aintegra-master.key` in the server's
+working directory, or on Path A without a key in `.env`, `docker compose cp app:/var/lib/aintegra/master.key ./aintegra-master.key`) in a
+separate safe place.
 
 **Restore** (stop the server first):
 
@@ -491,7 +495,7 @@ docker compose stop postgres               # Path B with compose
 podman stop aintegra-pg                    # Path B single container
 
 # remove everything, including ALL DATA (back up first)
-docker compose --profile app down -v       # also deletes the pgdata volume
+docker compose --profile app down -v       # also deletes the pgdata and appkey volumes
 podman rm aintegra-pg && podman volume rm aintegra-pgdata
 systemctl --user disable aintegra && rm ~/.config/systemd/user/aintegra.service
 ```
