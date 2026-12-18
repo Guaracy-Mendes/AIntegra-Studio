@@ -7,6 +7,8 @@ know it worked before you go on.
 Work through the steps in order the first time. Later you will mostly need [Daily operation](#10-daily-operation),
 [Backup and restore](#11-backup-and-restore) and [Troubleshooting](#13-troubleshooting).
 
+Once the server runs, the [user manual](USER_MANUAL.md) explains how to design, test, deploy and monitor workflows in the web UI.
+
 ## Contents
 
 1. [What you will run](#1-what-you-will-run)

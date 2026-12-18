@@ -5,6 +5,7 @@
 Agentic integration platform (iPaaS). Every workflow task is an agent exchanging a canonical JSON envelope.
 
 - `docs/RUNBOOK.md` — step-by-step local deployment (build, configure, run, verify, back up, troubleshoot)
+- `docs/USER_MANUAL.md` — user manual for the web UI, with screenshots (designing, testing, deploying and monitoring workflows; agent reference)
 - `docs/PRD.md`, `docs/IMPLEMENTATION_PLAN.md` — product and plan
 - `mockup/index.html` — offline clickable UI mockup (open directly in a browser)
 - `crates/` — Rust workspace
