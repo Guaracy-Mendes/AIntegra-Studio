@@ -512,8 +512,10 @@ async fn db_trigger_runs_once_per_new_row() {
     aintegra_api::scheduler::spawn(st.clone());
     let base = serve(app(st)).await;
     let c = reqwest::Client::new();
+    // the database URL comes from a connection, as the designer's connection picker sets it up
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/connections"), json!({"name":"trig-db","kind":"postgres","config":{},"secrets":{"url": url}})).await;
     let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"dbp","mode":"async","nodes":[
-        {"id":"t","type":"trigger.db","config":{"url": url, "query":"SELECT id, item FROM trig_orders WHERE ($1::int IS NULL OR id > $1::int) ORDER BY id","cursor_column":"id","from":"now","poll_ms":200}},
+        {"id":"t","type":"trigger.db","config":{"connection":"trig-db","query":"SELECT id, item FROM trig_orders WHERE ($1::int IS NULL OR id > $1::int) ORDER BY id","cursor_column":"id","from":"now","poll_ms":200}},
         {"id":"m","type":"data.map","config":{"mapping":{"got":"${body.item}"}}}],"edges":[["t","m"]]})).await;
     let id = w["summary"]["id"].as_str().unwrap();
     jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;

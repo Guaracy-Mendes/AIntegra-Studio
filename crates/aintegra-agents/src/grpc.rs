@@ -112,7 +112,7 @@ mod tests {
     use crate::testutil::ctx;
 
     async fn health_server() -> String {
-        let (mut reporter, svc) = tonic_health::server::health_reporter();
+        let (reporter, svc) = tonic_health::server::health_reporter();
         reporter.set_service_status("demo.Echo", tonic_health::ServingStatus::Serving).await;
         let refl = tonic_reflection::server::Builder::configure().register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET).build_v1().unwrap();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -140,7 +140,7 @@ mod tests {
     async fn https_with_a_private_ca() {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let (cert_pem, key_pem) = (cert.cert.pem(), cert.signing_key.serialize_pem());
-        let (mut reporter, svc) = tonic_health::server::health_reporter();
+        let (reporter, svc) = tonic_health::server::health_reporter();
         reporter.set_service_status("", tonic_health::ServingStatus::Serving).await;
         let refl = tonic_reflection::server::Builder::configure().register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET).build_v1().unwrap();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

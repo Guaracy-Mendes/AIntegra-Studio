@@ -208,7 +208,7 @@ function DesignerInner({ id }: { id: string }) {
     return m
   }, [issues])
   const shownNodes = useMemo(() => nodes.map(n => nodeIssues[n.id] || n.data.issue ? { ...n, data: { ...n.data, issue: nodeIssues[n.id] } } : n), [nodes, nodeIssues])
-  // keyboard: Esc closes windows, Delete removes the selected task, Ctrl+Z / Ctrl+Y undo and redo, Ctrl+C / Ctrl+V copy a task
+  // keyboard: Esc closes windows, Delete removes the selected task or arrow, Ctrl+Z / Ctrl+Y undo and redo, Ctrl+C / Ctrl+V copy a task
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
@@ -218,6 +218,7 @@ function DesignerInner({ id }: { id: string }) {
       if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return } // also while typing in a field
       if (typing) return
       if ((e.key === 'Delete' || e.key === 'Backspace') && selected) { e.preventDefault(); del() }
+      else if ((e.key === 'Delete' || e.key === 'Backspace') && edges.some(x => x.selected)) { e.preventDefault(); setEdges(es => es.filter(x => !x.selected)); mark() }
       else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); travel(e.shiftKey ? 1 : -1) }
       else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); travel(1) }
       else if (mod && e.key.toLowerCase() === 'c' && selected) { const n = nodes.find(x => x.id === selected); if (n) clip.current = { ...n.data.doc, x: n.position.x, y: n.position.y } }
@@ -288,6 +289,7 @@ function DesignerInner({ id }: { id: string }) {
             onEdgesChange={c => { onEdgesChange(c); if ((Array.isArray(c) ? (c as unknown as any[]) : []).some(x => x.type === "remove")) mark() }}
             onConnect={onConnect} onNodeClick={(_, n) => { setSelected(n.id); if (n.id !== selected) setWinOpen(false) }} onNodeDoubleClick={(_, n) => { setSelected(n.id); setWinOpen(true) }}
             onPaneClick={() => { setSelected(null); setWinOpen(false) }} zoomOnDoubleClick={false}
+            onEdgeClick={() => { setSelected(null); setWinOpen(false) }}
             onEdgeDoubleClick={(_, e) => { const l = prompt('Edge label (e.g. true / false)', (e.label as string) ?? ''); if (l !== null) { setEdges(es => es.map(x => x.id === e.id ? { ...x, label: l || undefined } : x)); mark() } }}
             deleteKeyCode={null}>
             <Background /><Controls /><MiniMap pannable zoomable />

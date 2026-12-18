@@ -52,27 +52,29 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
                 if now < slot.next { continue; }
                 slot.next = next_after(&p, now).unwrap_or(now + chrono::Duration::days(1));
                 if slot.running.as_ref().map(|h| !h.is_finished()).unwrap_or(false) { tracing::warn!("schedule for {wf_id} skipped: previous run still active"); continue; }
+                let cfg = if rabbit || file || kafka || dbp {
+                    match trigger_config(&state, &wf_id, &env, &t.config) { Ok(c) => c, Err(e) => { tracing::error!("{} for {wf_id}: {e}", t.type_id); continue } }
+                } else { t.config.clone() };
                 if dbp {
-                    let (st, cfg) = (state.clone(), t.config.clone());
+                    let st = state.clone();
                     let (wf_id2, doc2, env2, dep2) = (wf_id.clone(), doc.clone(), env.clone(), dep_id.clone());
                     slot.running = Some(tokio::spawn(async move { poll_db(st, cfg, wf_id2, doc2, version, env2, dep2).await }));
                     continue;
                 }
                 if kafka {
-                    let (st, cfg) = (state.clone(), t.config.clone());
+                    let st = state.clone();
                     let (wf_id2, doc2, env2, dep2) = (wf_id.clone(), doc.clone(), env.clone(), dep_id.clone());
                     slot.running = Some(tokio::spawn(async move { poll_kafka(st, cfg, wf_id2, doc2, version, env2, dep2).await }));
                     continue;
                 }
                 if file {
-                    let (st, cfg) = (state.clone(), t.config.clone());
+                    let st = state.clone();
                     let (wf_id2, doc2, env2) = (wf_id.clone(), doc.clone(), env.clone());
                     slot.running = Some(tokio::spawn(async move { poll_dir(st, cfg, wf_id2, doc2, version, env2).await }));
                     continue;
                 }
                 if rabbit {
                     let st = state.clone();
-                    let cfg = t.config.clone();
                     let (wf_id2, doc2, env2) = (wf_id.clone(), doc.clone(), env.clone());
                     slot.running = Some(tokio::spawn(async move { poll_queue(st, cfg, wf_id2, doc2, version, env2).await }));
                     continue;
@@ -86,14 +88,20 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// The settings a polling trigger runs with: the connection it names filled in, then `${…}` references
+/// (variables, secrets and the connection's secret settings) resolved for the deployment's environment.
+fn trigger_config(state: &AppState, wf_id: &str, env: &str, raw: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use aintegra_core::expr::{ExprCtx, Interp, Report};
+    let (vars, globals, mut secrets) = crate::variables_for_env(state, wf_id, env);
+    let mut cfg = raw.clone();
+    { let g = state.db.inner.read().unwrap(); crate::connections::apply(&g.connections, &mut cfg, &mut secrets)?; }
+    let ctx = ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
+    Interp::new(&ctx).resolve_value(&cfg, &mut Report::default()).map_err(|e| e.to_string())
+}
+
 /// Drain the queue: each message starts one execution (acked on receipt, so delivery is at-most-once).
 async fn poll_queue(state: AppState, cfg: serde_json::Value, wf_id: String, doc: serde_json::Value, version: u32, env: String) {
-    use aintegra_core::expr::{ExprCtx, Interp, Report};
-    let (vars, globals, secrets) = crate::variables_for_env(&state, &wf_id, &env);
-    let ctx = ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
-    let (mut rep, i) = (Report::default(), Interp::new(&ctx));
-    let (Ok(url), Ok(queue)) = (i.resolve_str(cfg["url"].as_str().unwrap_or(""), &mut rep), i.resolve_str(cfg["queue"].as_str().unwrap_or(""), &mut rep)) else { tracing::error!("trigger.rabbit for {wf_id}: cannot resolve url/queue"); return };
-    let (Some(url), Some(queue)) = (url.as_str().map(String::from), queue.as_str().map(String::from)) else { return };
+    let (Some(url), Some(queue)) = (cfg["url"].as_str().map(String::from), cfg["queue"].as_str().map(String::from)) else { tracing::error!("trigger.rabbit for {wf_id}: `url` and `queue` are required"); return };
     for _ in 0..50 { // bounded per tick so one busy queue cannot starve the scheduler
         match aintegra_agents::rabbit::fetch_one(&url, &queue).await {
             Ok(Some(msg)) => match crate::request(&state, &wf_id, &doc, version, &env, "rabbitmq", msg, Default::default(), false) {
@@ -112,12 +120,7 @@ static DB_CURSORS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, serde_js
 /// column. Each returned row starts one execution; the highest cursor value seen is remembered per deployment, in memory.
 /// With `from: now` the first poll only records the current high-water mark and skips the existing rows.
 async fn poll_db(state: AppState, cfg: serde_json::Value, wf_id: String, doc: serde_json::Value, version: u32, env: String, dep_id: String) {
-    use aintegra_core::expr::{ExprCtx, Interp, Report};
-    let (vars, globals, secrets) = crate::variables_for_env(&state, &wf_id, &env);
-    let ctx = ExprCtx { vars, globals, secrets: serde_json::to_value(&secrets).unwrap_or_default(), ..Default::default() };
-    let (mut rep, i) = (Report::default(), Interp::new(&ctx));
-    let url = i.resolve_str(cfg["url"].as_str().unwrap_or(""), &mut rep).ok().and_then(|v| v.as_str().map(String::from));
-    let (Some(url), Some(query), Some(col)) = (url, cfg["query"].as_str(), cfg["cursor_column"].as_str()) else { tracing::error!("trigger.db for {wf_id}: `url`, `query` and `cursor_column` are required"); return };
+    let (Some(url), Some(query), Some(col)) = (cfg["url"].as_str(), cfg["query"].as_str(), cfg["cursor_column"].as_str()) else { tracing::error!("trigger.db for {wf_id}: `url`, `query` and `cursor_column` are required"); return };
     let cursors = DB_CURSORS.get_or_init(Default::default);
     let known = cursors.lock().unwrap().get(&dep_id).cloned();
     let param = known.clone().unwrap_or(serde_json::Value::Null);
