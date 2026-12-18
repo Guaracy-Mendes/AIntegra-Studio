@@ -69,10 +69,18 @@ jobs:
 
   camel-runtime:
     runs-on: ubuntu-latest
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env: { ACCEPT_EULA: 'Y', MSSQL_SA_PASSWORD: 'Aintegra!Pass1' }
+        ports: ['1433:1433']
+    env:
+      AINTEGRA_TEST_MSSQL: 127.0.0.1:1433
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '21' }
+      - run: sleep 20 # SQL Server needs a moment before it accepts logins
       - run: mvn -B -f camel-runtime/pom.xml package
 
   camel-e2e:

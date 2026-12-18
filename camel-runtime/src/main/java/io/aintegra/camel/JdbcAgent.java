@@ -46,10 +46,41 @@ public class JdbcAgent {
         if (user != null && !user.isEmpty()) p.setProperty("user", user);
         if (pass != null && !pass.isEmpty()) p.setProperty("password", pass);
         DriverManager.setLoginTimeout(10);
-        for (Driver d : drivers()) {
-            if (d.acceptsURL(url)) return d.connect(url, p);
-        }
+        return driverFor(url).connect(url, p);
+    }
+
+    private static Driver driverFor(String url) throws Exception {
+        for (Driver d : drivers()) if (d.acceptsURL(url)) return d;
         throw new Bridge.BridgeException("CONFIG_ERROR", "no JDBC driver accepts `" + url.split("[?;]")[0] + "`; put the driver jar in AINTEGRA_JDBC_DRIVERS");
+    }
+
+    /** One small pool per (url, user, password); idle connections are dropped after a minute. */
+    private static final java.util.concurrent.ConcurrentHashMap<String, com.zaxxer.hikari.HikariDataSource> POOLS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static Connection pooled(String url, String user, String pass) throws Exception {
+        driverFor(url); // fail fast on a missing driver instead of retrying the connection
+        String key0 = url + "\u0000" + user + "\u0000" + (pass == null ? "" : Integer.toHexString(pass.hashCode()));
+        if (!POOLS.containsKey(key0)) connect(url, user, pass).close(); // first use: surface bad credentials / unreachable hosts at once, not after the pool's retries
+        return POOLS.computeIfAbsent(key0, k -> {
+            com.zaxxer.hikari.HikariConfig hc = new com.zaxxer.hikari.HikariConfig();
+            hc.setPoolName("jdbc-" + Integer.toHexString(k.hashCode()));
+            hc.setDataSource(new javax.sql.DataSource() {
+                public Connection getConnection() throws SQLException { try { return connect(url, user, pass); } catch (SQLException e) { throw e; } catch (Exception e) { throw new SQLException(e.getMessage(), e); } }
+                public Connection getConnection(String u, String p) throws SQLException { return getConnection(); }
+                public java.io.PrintWriter getLogWriter() { return null; }
+                public void setLogWriter(java.io.PrintWriter out) {}
+                public void setLoginTimeout(int seconds) {}
+                public int getLoginTimeout() { return 10; }
+                public java.util.logging.Logger getParentLogger() { return java.util.logging.Logger.getGlobal(); }
+                public <T> T unwrap(Class<T> c) throws SQLException { throw new SQLException("not a wrapper"); }
+                public boolean isWrapperFor(Class<?> c) { return false; }
+            });
+            hc.setMaximumPoolSize(Integer.parseInt(System.getenv().getOrDefault("AINTEGRA_JDBC_POOL_SIZE", "5")));
+            hc.setMinimumIdle(0);
+            hc.setIdleTimeout(60_000);
+            hc.setConnectionTimeout(15_000);
+            hc.setInitializationFailTimeout(-1); // do not fail pool creation when the database is down; each call reports it
+            return new com.zaxxer.hikari.HikariDataSource(hc);
+        }).getConnection();
     }
 
     /** Returns an output envelope {@code {"body": …}}. */
@@ -58,7 +89,7 @@ public class JdbcAgent {
         if (sql.endsWith(";")) sql = sql.substring(0, sql.length() - 1);
         if (url.isEmpty() || sql.isEmpty()) throw new Bridge.BridgeException("CONFIG_ERROR", "`url` and `query` are required");
         int max = cfg.path("max_rows").asInt(10_000);
-        try (Connection c = connect(url, cfg.path("username").asText(null), cfg.path("password").asText(null));
+        try (Connection c = pooled(url, cfg.path("username").asText(null), cfg.path("password").asText(null));
              PreparedStatement st = c.prepareStatement(sql)) {
             JsonNode params = cfg.path("params");
             for (int i = 0; i < params.size(); i++) bind(st, i + 1, params.get(i));
@@ -100,6 +131,15 @@ public class JdbcAgent {
     }
 
     private static void put(ObjectNode row, String name, ResultSet rs, int i) throws SQLException {
+        int type = rs.getMetaData().getColumnType(i);
+        // vendor timestamp classes (Oracle's TIMESTAMP, …) are not java.sql.Timestamp: ask the driver for standard types
+        if (type == Types.TIMESTAMP_WITH_TIMEZONE || type == -101 || type == -102) { // -101/-102: Oracle TIMESTAMP WITH (LOCAL) TIME ZONE
+            java.time.OffsetDateTime t = rs.getObject(i, java.time.OffsetDateTime.class);
+            if (t == null) row.putNull(name); else row.put(name, t.toString());
+            return;
+        }
+        if (type == Types.TIMESTAMP) { Timestamp t = rs.getTimestamp(i); if (t == null) row.putNull(name); else row.put(name, t.toInstant().toString()); return; }
+        if (type == Types.DATE) { Date d = rs.getDate(i); if (d == null) row.putNull(name); else row.put(name, d.toString()); return; }
         Object o = rs.getObject(i);
         if (o == null) row.putNull(name);
         else if (o instanceof Boolean b) row.put(name, b);
