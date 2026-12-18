@@ -17,7 +17,14 @@ async function req(method: string, url: string, body?: Json): Promise<Json> {
     if (t) { localStorage.setItem('aintegra_token', t); return req(method, url, body) }
   }
   const text = await r.text()
-  const data = text ? JSON.parse(text) : null
+  let data: Json = null
+  if (text) {
+    try { data = JSON.parse(text) } catch {
+      // a proxy or the browser can answer with HTML or plain text: report it instead of a JSON parse error
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText}: ${text.slice(0, 200)}`)
+      data = text
+    }
+  }
   if (!r.ok) throw new Error(data?.error?.message ?? `${r.status} ${r.statusText}`)
   return data
 }

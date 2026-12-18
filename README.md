@@ -75,6 +75,14 @@ Pages: workflows list, designer (React Flow canvas, agent palette, config window
 executions (live task tree + streamed log, step replay), API catalog (OpenAPI upload, versions, mock data),
 variables (secure values, audited reveal), deployments (version → environment, change summary, Camel bundle).
 
+Designer: a single click selects a task and a double click opens its settings window (drag, resize, maximize, Esc closes).
+Delete removes the selected task, Ctrl+Z / Ctrl+Y undo and redo, Ctrl+C / Ctrl+V copy a task, Ctrl+S saves. The palette has a search box.
+The design is validated as you edit: tasks with problems get a badge, and `${var.x}`, `${global.x}`, `${secret.x}` or `${task.x}` references
+that match nothing are flagged. The Versions window compares any published version with the draft and restores it as the draft, and the JSON
+button edits the whole design as text. Script and JSONata editors have a test pane that runs the code against a sample body
+(`POST /v1/scripts/test`). Deployments can be undeployed or rolled back to the version that ran before; executions can be searched and paged,
+and show the cause chain of an error with links between a parent execution and the sub-workflow it called.
+
 - Failure alerts can also be emailed: set `AINTEGRA_ALERT_SMTP` (`host[:port]`) and `AINTEGRA_ALERT_EMAIL_TO` (optional `AINTEGRA_ALERT_EMAIL_FROM`, `AINTEGRA_ALERT_SMTP_USER`, `AINTEGRA_ALERT_SMTP_PASSWORD`).
 - `DELETE /v1/executions/{id}` (admin) erases a finished execution, its tasks and events (right to erasure); audited.
 
@@ -86,6 +94,16 @@ traces, the web designer with live executions and replay, and a Docker image. Co
 real servers (Postgres, MySQL, MongoDB, Redis, RabbitMQ, Kafka, ActiveMQ, LDAP, SFTP, FTP); SMPP uses a stub SMSC.
 
 `db.jdbc` takes a JDBC URL. The server runs PostgreSQL, MySQL/MariaDB and SQLite itself. Other engines (Oracle and SQL Server drivers are bundled) run in the Camel runtime: it asks the server to resolve the task settings (so `${secret.x}` works), then executes the statement with JDBC. Put further driver jars (DB2, Informix, …) in a directory and set `AINTEGRA_JDBC_DRIVERS` on the runtime. Connections are pooled per URL and user (HikariCP, `AINTEGRA_JDBC_POOL_SIZE`, default 5; idle ones close after a minute), and bad credentials or an unreachable host fail on first use instead of after retries. Such engines cannot be run from the Studio's own run window, only from a deployed route.
+
+Flow control also covers `flow.split` (split / aggregate, concurrent by default, `aggregate`: collect, merge, concat, count, first or last),
+`while` / `until` conditions on loops (with `max_iterations`), `flow.subflow` (call another workflow by id or name, wait for its output or
+fire and forget; depth is limited to 8), a per-task circuit breaker (`circuit: {threshold, cooldown_ms}`) and jittered retry backoff.
+Deploying validates the version first and refuses mocks in `prod`. Webhooks convert XML, CSV, YAML and form bodies to JSON unless the trigger sets `parse: false`.
+
+Known gaps: the Camel export has no equivalent for `while` / `until` loops (it splits over `items`), and sub-workflow calls from Camel go
+through the agent bridge. There is no connections manager yet (connection settings live in task config and variables), no resume of
+executions interrupted by a crash, no WebSocket stream (SSE only) or ETags, no visual request/response mapper and no `${` autocomplete
+in the editors.
 
 GitOps: `GET /v1/gitops/export` and `POST /v1/gitops/import` move workflow drafts and non-secure variables as one JSON snapshot; `scripts/gitops.sh export|import <dir>` keeps them as files in a git directory.
 

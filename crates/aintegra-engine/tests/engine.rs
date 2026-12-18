@@ -346,3 +346,91 @@ async fn schemas_validate_input_and_output_and_drive_mocks() {
     let w = wf(json!({"nodes":[{"id":"x","type":"data.map","output_schema":{"type":"nonsense"}}]}));
     assert!(w.validate(&e.registry).iter().any(|i| i.message.contains("output_schema")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn while_loop_feeds_its_own_output_until_the_condition_fails() {
+    let (e, _) = engine();
+    let w = wf(json!({"nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"l","type":"flow.loop","config":{"while":"body.n < 5"},"children":["inc"]},
+        {"id":"inc","type":"data.script","config":{"script":"return {n: body.n + 2}"}}],
+        "edges":[["t","l"]]}));
+    let o = e.run(RunRequest::new(w, json!({"n": 0}))).await;
+    assert_eq!(o.status, ExecStatus::Succeeded, "{:?}", o.error);
+    assert_eq!(o.output, json!({"n": 6}));
+    // `until` runs at least once; the guard stops endless loops
+    let w = wf(json!({"nodes":[
+        {"id":"l","type":"flow.loop","config":{"until":"true"},"children":["inc"]},
+        {"id":"inc","type":"data.script","config":{"script":"return {n: body.n + 1}"}}]}));
+    assert_eq!(e.run(RunRequest::new(w, json!({"n": 0}))).await.output, json!({"n": 1}));
+    let w = wf(json!({"nodes":[{"id":"l","type":"flow.loop","config":{"while":"true","max_iterations":3},"children":[]}]}));
+    assert_eq!(e.run(RunRequest::new(w, json!({}))).await.error.unwrap().code, "LOOP_LIMIT");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_runs_items_concurrently_and_aggregates() {
+    let (e, _) = engine();
+    let mk = |agg: &str| wf(json!({"nodes":[
+        {"id":"s","type":"flow.split","config":{"aggregate": agg},"children":["d"]},
+        {"id":"d","type":"flow.delay","config":{"ms": 200}}]}));
+    let t0 = std::time::Instant::now();
+    let o = e.run(RunRequest::new(mk("collect"), json!([1, 2, 3, 4, 5, 6]))).await;
+    assert_eq!(o.output, json!([1, 2, 3, 4, 5, 6]), "order is kept");
+    assert!(t0.elapsed() < std::time::Duration::from_millis(1000), "items run in parallel: {:?}", t0.elapsed());
+    assert_eq!(e.run(RunRequest::new(mk("count"), json!([1, 2]))).await.output, json!({"count": 2}));
+    assert_eq!(e.run(RunRequest::new(mk("concat"), json!([[1], [2, 3]]))).await.output, json!([1, 2, 3]));
+    assert_eq!(e.run(RunRequest::new(mk("merge"), json!([{"a": 1}, {"b": 2}]))).await.output, json!({"a": 1, "b": 2}));
+    assert_eq!(e.run(RunRequest::new(mk("bogus"), json!([1]))).await.error.unwrap().code, "CONFIG_ERROR");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn circuit_breaker_opens_after_repeated_failures() {
+    let (e, _) = engine();
+    let w = wf(json!({"id":"cb","nodes":[{"id":"h","type":"test.fail","circuit":{"threshold":2,"cooldown_ms":60000}}]}));
+    for _ in 0..2 { assert_eq!(e.run(RunRequest::new(w.clone(), json!({}))).await.error.unwrap().code, "HARD"); }
+    assert_eq!(e.run(RunRequest::new(w.clone(), json!({}))).await.error.unwrap().code, "CIRCUIT_OPEN");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jitter_backoff_retries() {
+    let (e, c) = engine();
+    let w = wf(json!({"nodes":[{"id":"f","type":"test.flaky","config":{"fail_times":2},"retry":{"max_attempts":3,"backoff_ms":2,"backoff":"jitter"}}]}));
+    assert_eq!(e.run(RunRequest::new(w, json!({}))).await.status, ExecStatus::Succeeded);
+    assert_eq!(c.load(Ordering::SeqCst), 3);
+}
+
+struct Loader(Vec<Workflow>);
+impl SubflowLoader for Loader {
+    fn request(&self, workflow: &str, _v: Option<u32>, env: &str, body: Value, headers: serde_json::Map<String, Value>) -> Result<RunRequest, String> {
+        let w = self.0.iter().find(|w| w.id == workflow || w.name == workflow).cloned().ok_or_else(|| format!("workflow `{workflow}` not found"))?;
+        let mut r = RunRequest::new(w, body); r.env = env.into(); r.headers = headers; Ok(r)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subflow_calls_another_workflow() {
+    let (e, _) = engine();
+    let child = wf(json!({"id":"child","name":"Child","nodes":[{"id":"m","type":"data.map","config":{"mapping":{"double":"{{ body.n * 2 }}"}}}]}));
+    let failing = wf(json!({"id":"bad","nodes":[{"id":"h","type":"test.fail"}]}));
+    let recursive = wf(json!({"id":"rec","nodes":[{"id":"c","type":"flow.subflow","config":{"workflow":"rec"}}]}));
+    e.set_loader(Arc::new(Loader(vec![child, failing, recursive])));
+    let parent = wf(json!({"nodes":[{"id":"c","type":"flow.subflow","config":{"workflow":"Child"}}]}));
+    let o = e.run(RunRequest::new(parent, json!({"n": 21}))).await;
+    assert_eq!(o.status, ExecStatus::Succeeded, "{:?}", o.error);
+    assert_eq!(o.output, json!({"double": 42}));
+    let all = e.store.list_execs(|x| x.trigger.starts_with("subflow:"), 10);
+    assert_eq!(all.len(), 1, "the child is an execution of its own");
+    // async call returns the child id at once
+    let o = e.run(RunRequest::new(wf(json!({"nodes":[{"id":"c","type":"flow.subflow","config":{"workflow":"child","wait":false}}]})), json!({"n": 1}))).await;
+    assert!(o.output["execution_id"].as_str().unwrap().starts_with("exec"));
+    // failures carry the child's error as the cause
+    let o = e.run(RunRequest::new(wf(json!({"nodes":[{"id":"c","type":"flow.subflow","config":{"workflow":"bad"}}]})), json!({}))).await;
+    let err = o.error.unwrap();
+    assert_eq!((err.code.as_str(), err.cause[0].code.as_str()), ("SUBFLOW_FAILED", "HARD"));
+    // unknown targets and endless recursion are stopped
+    assert_eq!(e.run(RunRequest::new(wf(json!({"nodes":[{"id":"c","type":"flow.subflow","config":{"workflow":"nope"}}]})), json!({}))).await.error.unwrap().code, "SUBFLOW_NOT_FOUND");
+    let o = e.run(RunRequest::new(wf(json!({"nodes":[{"id":"c","type":"flow.subflow","config":{"workflow":"rec"}}]})), json!({}))).await;
+    let err = o.error.unwrap();
+    assert_eq!(err.code, "SUBFLOW_FAILED");
+    assert!(format!("{err:?}").contains("SUBFLOW"), "{err:?}");
+}

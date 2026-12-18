@@ -38,7 +38,7 @@ export function CommandPalette() {
   if (!open) return null
   return (
     <div className="palette-back" onMouseDown={() => setOpen(false)}>
-      <div className="palette" role="dialog" aria-label="Command palette" onMouseDown={e => e.stopPropagation()}>
+      <div className="cmdk" role="dialog" aria-label="Command palette" onMouseDown={e => e.stopPropagation()}>
         <input ref={input} value={q} placeholder="Go to a page, workflow or execution…" onChange={e => { setQ(e.target.value); setSel(0) }}
           onKeyDown={e => {
             if (e.key === 'ArrowDown') { e.preventDefault(); setSel(s => Math.min(s + 1, shown.length - 1)) }

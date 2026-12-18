@@ -6,6 +6,6 @@ mod run;
 pub mod store;
 
 pub use events::EventHub;
-pub use model::{Edge, Issue, MockCfg, Mode, Node, RetryPolicy, Workflow};
-pub use run::{Engine, ExecutionOutcome, RunRequest, Started};
+pub use model::{CircuitCfg, Edge, Issue, MockCfg, Mode, Node, RetryPolicy, Workflow, CONTAINER_TYPES, CONTROL_TYPES};
+pub use run::{Engine, ExecutionOutcome, RunRequest, Started, SubflowLoader};
 pub use store::{ExecStatus, Execution, Persist, RunStore, TaskRun, TaskStatus};

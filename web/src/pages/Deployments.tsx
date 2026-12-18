@@ -16,6 +16,17 @@ export function Deployments() {
   const deploy = async () => {
     try { const d = await api.post(`/v1/workflows/${f.wf}/deploy`, { version: +f.version, env: f.env }); setMsg({ ok: true, text: `Deployed v${d.version} to ${d.env}` }); load() } catch (e: any) { setMsg({ ok: false, text: e.message }) }
   }
+  const undeploy = async (d: any) => {
+    if (!confirm(`Stop ${name(d.workflow_id)} v${d.version} in ${d.env}? Its triggers stop receiving work.`)) return
+    try { await api.post(`/v1/deployments/${d.id}/undeploy`); setMsg({ ok: true, text: `Undeployed ${name(d.workflow_id)} from ${d.env}` }); load() } catch (e: any) { setMsg({ ok: false, text: e.message }) }
+  }
+  // the version that ran in this environment before the given deployment
+  const previous = (d: any) => deps.filter(x => x.workflow_id === d.workflow_id && x.env === d.env && x.version !== d.version && x.deployed_at < d.deployed_at)
+    .sort((a, b) => b.deployed_at.localeCompare(a.deployed_at))[0]?.version ?? (d.version > 1 ? d.version - 1 : null)
+  const rollback = async (d: any, v: number) => {
+    if (!confirm(`Roll ${name(d.workflow_id)} in ${d.env} back from v${d.version} to v${v}?`)) return
+    try { await api.post(`/v1/workflows/${d.workflow_id}/deploy`, { version: v, env: d.env }); setMsg({ ok: true, text: `Rolled back to v${v} in ${d.env}` }); load() } catch (e: any) { setMsg({ ok: false, text: e.message }) }
+  }
   const compare = async () => {
     const n = +f.version; if (n < 2) return setDiff({ none: true })
     setDiff(await api.get(`/v1/workflows/${f.wf}/diff?from=${n - 1}&to=${n}`))
@@ -41,7 +52,9 @@ export function Deployments() {
           <tbody>{deps.map(d => (
             <tr key={d.id}><td>{name(d.workflow_id)}</td><td><span className="chip">v{d.version}</span></td><td>{d.env}</td>
               <td><span className={'badge ' + (d.status === 'active' ? 'succeeded' : '')}>{d.status}</span></td><td>{new Date(d.deployed_at).toLocaleString()}</td>
-              <td><button onClick={async () => setBundle(await api.get(`/v1/deployments/${d.id}/bundle`))}>Camel bundle</button></td></tr>))}</tbody></table>)}
+              <td className="actions"><button onClick={async () => setBundle(await api.get(`/v1/deployments/${d.id}/bundle`))}>Camel bundle</button>
+                {d.status === 'active' && previous(d) != null && <button onClick={() => rollback(d, previous(d))}>Roll back to v{previous(d)}</button>}
+                {d.status === 'active' && <button className="danger" onClick={() => undeploy(d)}>Undeploy</button>}</td></tr>))}</tbody></table>)}
       {bundle && <div className="card"><div className="row"><b>Camel bundle</b><span className="muted">{bundle.hash}</span><span className="grow" /><button onClick={() => setBundle(null)}>Close</button></div>
         {bundle.files.map((f: any) => <div key={f.path}><h4>{f.path}</h4><pre>{f.content}</pre></div>)}</div>}
     </section>

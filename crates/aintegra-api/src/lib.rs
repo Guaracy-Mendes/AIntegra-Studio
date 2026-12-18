@@ -60,7 +60,9 @@ impl AppState {
             for b in bad { tracing::warn!("plugin rejected: {b}"); }
         }
         reg.register(aintegra_catalog::ApiCatalogAgent(db.clone()));
-        Self { engine: Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default())), db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new),
+        let engine = Engine::new(Arc::new(reg), Arc::new(aintegra_script::QuickJs::default()));
+        engine.set_loader(Arc::new(DbLoader(db.clone())));
+        Self { engine, db, api_token: std::env::var("AINTEGRA_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Arc::new),
                tokens: Arc::new(std::env::var("AINTEGRA_TOKENS").map(|v| parse_tokens(&v)).unwrap_or_default()), jwt: jwt::Jwt::from_env(), max_running: std::env::var("AINTEGRA_MAX_RUNNING").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0), tenant: "default".into() }
     }
     /// State for an additional tenant of a multi-tenant instance: its own engine, data and credentials
@@ -74,6 +76,28 @@ impl AppState {
         s
     }
 }
+/// Resolves `flow.subflow` targets: by id or name; latest published version unless one is given, the draft when none is published.
+struct DbLoader(Arc<Db>);
+impl aintegra_engine::SubflowLoader for DbLoader {
+    fn request(&self, workflow: &str, version: Option<u32>, env: &str, body: Value, headers: Map<String, Value>) -> Result<RunRequest, String> {
+        let (id, doc, ver) = {
+            let g = self.0.inner.read().unwrap();
+            let r = g.workflows.get(workflow).or_else(|| g.workflows.values().find(|w| w.name == workflow)).ok_or_else(|| format!("workflow `{workflow}` not found"))?;
+            match version {
+                Some(n) => (r.id.clone(), r.versions.iter().find(|v| v.version == n).ok_or_else(|| format!("workflow `{workflow}` has no version {n}"))?.doc.clone(), n),
+                None => match r.versions.last() { Some(v) => (r.id.clone(), v.doc.clone(), v.version), None => (r.id.clone(), r.draft.clone(), 0) },
+            }
+        };
+        let mut wf: Workflow = serde_json::from_value(doc).map_err(|e| format!("workflow `{workflow}` is invalid: {e}"))?;
+        if wf.id.is_empty() { wf.id = id.clone(); }
+        if wf.name.is_empty() { wf.name = id.clone(); }
+        let (vars, globals, secrets) = variables_in(&self.0, &id, env);
+        let mut r = RunRequest::new(wf, body);
+        r.version = ver; r.env = env.into(); r.headers = headers; r.vars = vars; r.globals = globals; r.secrets = secrets;
+        Ok(r)
+    }
+}
+
 impl Default for AppState { fn default() -> Self { Self::new() } }
 
 pub struct ApiError(StatusCode, String, String);
@@ -128,6 +152,9 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/workflows/{id}/deploy", post(deploy))
         .route("/v1/deployments", get(list_deployments))
         .route("/v1/deployments/{id}/bundle", get(deployment_bundle))
+        .route("/v1/deployments/{id}/undeploy", post(undeploy))
+        .route("/v1/workflows/{id}/versions/{version}/restore", post(restore_version))
+        .route("/v1/scripts/test", post(test_script))
         .route("/v1/catalogs", get(list_catalogs).post(upload_catalog))
         .route("/v1/catalogs/{id}", get(get_catalog))
         .route("/v1/catalogs/{id}/diff", get(diff_catalog))
@@ -166,7 +193,8 @@ async fn execute_agent(State(s): State<AppState>, Path(type_id): Path<String>, J
 pub(crate) async fn run_agent(s: &AppState, type_id: &str, req: &Value) -> Result<Value, ApiError> {
     let type_id = type_id.to_string();
     use aintegra_core::expr::{ExprCtx, Interp, Report};
-    if type_id.starts_with("trigger.") || matches!(type_id.as_str(), "flow.decision" | "flow.loop" | "flow.try" | "flow.parallel") { return Err(ApiError::bad(format!("`{type_id}` is control flow and cannot be executed on its own"))); }
+    if type_id.starts_with("trigger.") || matches!(type_id.as_str(), "flow.decision" | "flow.loop" | "flow.split" | "flow.try" | "flow.parallel") { return Err(ApiError::bad(format!("`{type_id}` is control flow and cannot be executed on its own"))); }
+    if type_id == "flow.subflow" { return bridge_subflow(s, req).await; }
     let agent = s.engine.registry.get(&type_id).ok_or_else(|| ApiError::not_found("agent type"))?;
     let (vars, globals, secrets) = variables_for(s, req["workflow_id"].as_str().unwrap_or(""));
     let mut env = aintegra_core::Envelope::new(req["execution_id"].as_str().unwrap_or("bridge"), req["body"].clone());
@@ -192,11 +220,23 @@ pub(crate) async fn run_agent(s: &AppState, type_id: &str, req: &Value) -> Resul
     }
 }
 
+/// `flow.subflow` reached through the Camel bridge: runs as a one-step execution on this server, so the child shows up like any other.
+async fn bridge_subflow(s: &AppState, req: &Value) -> Result<Value, ApiError> {
+    let wf_id = req["workflow_id"].as_str().unwrap_or("bridge");
+    let doc = json!({"id": wf_id, "name": format!("{wf_id} (bridge call)"), "mode": "sync",
+        "nodes": [{"id": "t", "type": "trigger.manual"}, {"id": "call", "type": "flow.subflow", "config": req["config"]}], "edges": [["t", "call"]]});
+    let r = request(s, wf_id, &doc, 0, req["env"].as_str().unwrap_or("dev"), "bridge", req["body"].clone(), req["headers"].as_object().cloned().unwrap_or_default(), false)?;
+    let o = s.engine.run(r).await;
+    match o.error { None => Ok(json!({"body": o.output})), Some(e) => Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, &e.code, e.message)) }
+}
+
 async fn agents(State(s): State<AppState>) -> Json<Value> {
     let mut items = serde_json::to_value(s.engine.registry.descriptors()).unwrap();
     // control-flow nodes are executed by the engine itself
-    let ctl = [("flow.decision", "Decision", "Branch on a condition (edge labels true/false)"), ("flow.loop", "Loop", "For-each over an array; children run per item"),
-               ("flow.try", "Try / Catch", "Lanes: try, catch, finally"), ("flow.parallel", "Parallel", "Run branches concurrently")];
+    let ctl = [("flow.decision", "Decision", "Branch on a condition (edge labels true/false)"), ("flow.loop", "Loop", "For-each over `items` (or the body array), or `while` / `until` a JavaScript condition on `body`; max_iterations guard"),
+               ("flow.try", "Try / Catch", "Lanes: try, catch, finally"), ("flow.parallel", "Parallel", "Run branches concurrently"),
+               ("flow.split", "Split / aggregate", "Children run per item, 8 at a time by default (concurrency); results combined by `aggregate`: collect, merge, concat, count, first, last"),
+               ("flow.subflow", "Call workflow", "Run another workflow (workflow: id or name, version, wait: true|false, body) and use its result")];
     for (id, label, d) in ctl {
         items.as_array_mut().unwrap().push(json!({"type_id": id, "label": label, "category": "Flow control", "backend": "rust", "description": d, "config_schema": {"type":"object"}, "raw_config_keys": [], "implemented": true}));
     }
@@ -261,10 +301,55 @@ async fn delete_workflow(State(s): State<AppState>, Path(id): Path<String>) -> R
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn validate_workflow(State(s): State<AppState>, Path(id): Path<String>) -> R {
-    let doc = s.db.inner.read().unwrap().workflows.get(&id).ok_or_else(|| ApiError::not_found("workflow"))?.draft.clone();
-    let issues = parse_wf(&doc)?.validate(&s.engine.registry);
-    Ok(Json(json!({"valid": !issues.iter().any(|i| i.level == "error"), "issues": issues})))
+/// Validates the saved draft, or the document in the body (live validation in the designer, nothing is saved).
+async fn validate_workflow(State(s): State<AppState>, Path(id): Path<String>, body: Option<Json<Value>>) -> R {
+    let saved = s.db.inner.read().unwrap().workflows.get(&id).ok_or_else(|| ApiError::not_found("workflow"))?.draft.clone();
+    let doc = match body { Some(Json(d)) if d.get("nodes").is_some() => d, _ => saved };
+    let wf = parse_wf(&doc)?;
+    let mut issues: Vec<Value> = wf.validate(&s.engine.registry).iter().map(|i| serde_json::to_value(i).unwrap_or_default()).collect();
+    issues.extend(unresolved_refs(&s, &id, &wf));
+    Ok(Json(json!({"valid": !issues.iter().any(|i| i["level"] == "error"), "issues": issues})))
+}
+
+/// Warnings for `${var.x}`, `${global.x}`, `${secret.x}` naming no variable and `${task.x…}` naming no task.
+fn unresolved_refs(s: &AppState, id: &str, wf: &Workflow) -> Vec<Value> {
+    let (vars, globals, secrets) = variables_for(s, id);
+    let env_names: std::collections::HashSet<String> = s.db.inner.read().unwrap().variables.iter().filter(|v| v.scope.starts_with("env:")).map(|v| v.name.clone()).collect();
+    let mut out = vec![];
+    fn strings<'a>(v: &'a Value, acc: &mut Vec<&'a str>) {
+        match v { Value::String(x) => acc.push(x), Value::Array(a) => a.iter().for_each(|x| strings(x, acc)), Value::Object(o) => o.values().for_each(|x| strings(x, acc)), _ => {} }
+    }
+    for n in &wf.nodes {
+        let mut texts = vec![];
+        strings(&n.config, &mut texts);
+        for t in texts {
+            let mut rest = t;
+            while let Some(i) = rest.find("${") {
+                let after = &rest[i + 2..];
+                let Some(j) = after.find('}') else { break };
+                let inner = &after[..j];
+                rest = &after[j + 1..];
+                // a coalescing chain (`a | b | 'x'`) is fine when any part resolves or a literal default ends it
+                let parts: Vec<&str> = inner.split('|').map(str::trim).collect();
+                if parts.iter().any(|p| p.starts_with('\'') || p.starts_with('"') || p.parse::<f64>().is_ok()) { continue; }
+                let missing: Vec<&str> = parts.iter().copied().filter(|p| {
+                    let (ns, path) = p.split_once('.').unwrap_or((p, ""));
+                    let name = path.split(['.', '[']).next().unwrap_or("");
+                    match ns {
+                        "var" | "vars" | "local" => vars.get(name).is_none() && globals.get(name).is_none() && !env_names.contains(name),
+                        "global" => globals.get(name).is_none() && !env_names.contains(name),
+                        "secret" | "secrets" => !secrets.contains_key(name) && !env_names.contains(name),
+                        "task" | "tasks" => wf.node(name).is_none(),
+                        _ => false,
+                    }
+                }).collect();
+                if !missing.is_empty() && missing.len() == parts.len() {
+                    out.push(json!({"level": "warning", "node": n.id, "message": format!("`${{{inner}}}` does not match any variable or task")}));
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Deserialize, Default)]
@@ -301,7 +386,8 @@ struct DiffQ { from: u32, to: u32 }
 async fn diff_versions(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<DiffQ>) -> R {
     let g = s.db.inner.read().unwrap();
     let r = g.workflows.get(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
-    let doc = |n: u32| r.versions.iter().find(|v| v.version == n).map(|v| v.doc.clone()).ok_or_else(|| ApiError::not_found(&format!("version {n}")));
+    // version 0 is the current draft
+    let doc = |n: u32| if n == 0 { Ok(r.draft.clone()) } else { r.versions.iter().find(|v| v.version == n).map(|v| v.doc.clone()).ok_or_else(|| ApiError::not_found(&format!("version {n}"))) };
     Ok(Json(diff(&doc(q.from)?, &doc(q.to)?)))
 }
 
@@ -409,19 +495,22 @@ async fn reveal_var(State(s): State<AppState>, Path(id): Path<String>) -> R {
 /// (vars, globals, secrets) visible to a workflow.
 pub(crate) fn variables_for(s: &AppState, wf_id: &str) -> (Value, Value, HashMap<String, String>) { variables_for_env(s, wf_id, "") }
 
-/// Same, plus the variables scoped to the environment (`env:prod`), which override globals of the same name.
-pub(crate) fn variables_for_env(s: &AppState, wf_id: &str, env: &str) -> (Value, Value, HashMap<String, String>) {
-    let g = s.db.inner.read().unwrap();
+/// Same, plus the variables scoped to the environment (`env:prod`). Precedence, lowest first: global, environment, workflow-local.
+pub(crate) fn variables_for_env(s: &AppState, wf_id: &str, env: &str) -> (Value, Value, HashMap<String, String>) { variables_in(&s.db, wf_id, env) }
+
+pub(crate) fn variables_in(db: &Db, wf_id: &str, env: &str) -> (Value, Value, HashMap<String, String>) {
+    let g = db.inner.read().unwrap();
     let (mut vars, mut globals, mut secrets) = (Map::new(), Map::new(), HashMap::new());
     let env_scope = format!("env:{env}");
-    // globals and workflow-local first, then the environment layer on top
-    for v in g.variables.iter().filter(|v| v.scope != env_scope).chain(g.variables.iter().filter(|v| !env.is_empty() && v.scope == env_scope)) {
-        let local = v.scope == wf_id;
-        if !(local || v.scope == "global" || (!env.is_empty() && v.scope == env_scope)) { continue; }
-        if v.scope == env_scope { globals.remove(&v.name); secrets.remove(&v.name); }
-        if v.secure { secrets.insert(v.name.clone(), v.value.as_str().map(String::from).unwrap_or_else(|| v.value.to_string())); }
-        else if local { vars.insert(v.name.clone(), v.value.clone()); }
-        else { globals.insert(v.name.clone(), v.value.clone()); }
+    let layers: [&dyn Fn(&Variable) -> bool; 3] = [&|v| v.scope == "global", &|v| !env.is_empty() && v.scope == env_scope, &|v| !wf_id.is_empty() && v.scope == wf_id];
+    for (layer, keep) in layers.iter().enumerate() {
+        for v in g.variables.iter().filter(|v| keep(v)) {
+            // a later layer replaces the name wherever an earlier one put it
+            globals.remove(&v.name); vars.remove(&v.name); secrets.remove(&v.name);
+            if v.secure { secrets.insert(v.name.clone(), v.value.as_str().map(String::from).unwrap_or_else(|| v.value.to_string())); }
+            else if layer == 2 { vars.insert(v.name.clone(), v.value.clone()); }
+            else { globals.insert(v.name.clone(), v.value.clone()); }
+        }
     }
     (Value::Object(vars), Value::Object(globals), secrets)
 }
@@ -464,6 +553,7 @@ async fn run_workflow(State(s): State<AppState>, Path(id): Path<String>, body: O
     let wf = parse_wf(&doc)?;
     let issues = wf.validate(&s.engine.registry);
     if issues.iter().any(|i| i.level == "error") { return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_FAILED", serde_json::to_string(&issues).unwrap_or_default())); }
+    if q.mocks && is_prod(q.env.as_deref().unwrap_or("")) { return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "MOCKS_IN_PROD", "mock data cannot be used in a production environment")); }
     let wait = q.wait.unwrap_or(wf.mode == aintegra_engine::Mode::Sync);
     let req = request(&s, &id, &doc, ver, q.env.as_deref().filter(|e| !e.is_empty()).unwrap_or("dev"), "manual", q.body, q.headers, q.mocks)?;
     let started = s.engine.start(req);
@@ -478,7 +568,14 @@ fn dev() -> String { "dev".into() }
 
 async fn deploy(State(s): State<AppState>, Path(id): Path<String>, Json(q): Json<DeployReq>) -> R<(StatusCode, Json<Value>)> {
     let (doc, _) = load_doc(&s, &id, Some(q.version))?;
-    let hash = aintegra_camel::export_bundle(&parse_wf(&doc)?, q.version, &q.env).hash;
+    let wf = parse_wf(&doc)?;
+    let issues = wf.validate(&s.engine.registry);
+    if issues.iter().any(|i| i.level == "error") { return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_FAILED", serde_json::to_string(&issues).unwrap_or_default())); }
+    if is_prod(&q.env) {
+        let mocked: Vec<&str> = wf.nodes.iter().filter(|n| n.mock.as_ref().map(|m| m.enabled).unwrap_or(false)).map(|n| n.id.as_str()).collect();
+        if !mocked.is_empty() { return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "MOCKS_IN_PROD", format!("turn off mock data before deploying to {}: {}", q.env, mocked.join(", ")))); }
+    }
+    let hash = aintegra_camel::export_bundle(&wf, q.version, &q.env).hash;
     let mut g = s.db.inner.write().unwrap();
     // one active deployment per workflow and environment
     for d in g.deployments.iter_mut().filter(|d| d.workflow_id == id && d.env == q.env) { d.status = "superseded".into(); }
@@ -491,6 +588,60 @@ async fn deploy(State(s): State<AppState>, Path(id): Path<String>, Json(q): Json
     if let Some(m) = &g.meta { m.deployments(&rows); }
     Ok((StatusCode::CREATED, Json(out)))
 }
+fn is_prod(env: &str) -> bool { matches!(env.to_ascii_lowercase().as_str(), "prod" | "production" | "prd") }
+
+/// Stops a deployment: its webhook route and triggers go away. Deploying an older version is the rollback.
+async fn undeploy(State(s): State<AppState>, Path(id): Path<String>) -> R {
+    let mut g = s.db.inner.write().unwrap();
+    let d = g.deployments.iter_mut().find(|d| d.id == id).ok_or_else(|| ApiError::not_found("deployment"))?;
+    if d.status != "active" { return Err(ApiError::new(StatusCode::CONFLICT, "CONFLICT", format!("deployment is {}, not active", d.status))); }
+    d.status = "undeployed".into();
+    let (out, row, wf, ver, env) = (serde_json::to_value(&*d).unwrap(), d.clone(), d.workflow_id.clone(), d.version, d.env.clone());
+    g.audit("workflow.undeploy", &format!("{wf}@v{ver} ← {env}"));
+    if let Some(m) = &g.meta { m.deployments(&[row]); }
+    Ok(Json(out))
+}
+
+/// Replaces the draft with a published version (the versions themselves stay immutable).
+async fn restore_version(State(s): State<AppState>, Path((id, version)): Path<(String, u32)>) -> R {
+    let mut g = s.db.inner.write().unwrap();
+    let r = g.workflows.get_mut(&id).ok_or_else(|| ApiError::not_found("workflow"))?;
+    let mut doc = r.versions.iter().find(|v| v.version == version).ok_or_else(|| ApiError::not_found(&format!("version {version}")))?.doc.clone();
+    doc["id"] = json!(id);
+    if let Some(n) = doc.get("name").and_then(|v| v.as_str()) { r.name = n.to_string(); }
+    r.draft = doc;
+    r.updated_at = Utc::now();
+    let (out, rec) = (json!({"summary": rec_summary(r), "draft": r.draft}), r.clone());
+    if let Some(m) = &g.meta { m.workflow(&rec); }
+    g.audit("workflow.restore", &format!("{id}@v{version}"));
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct ScriptTest { #[serde(default = "js")] language: String, code: String, #[serde(default)] body: Value, #[serde(default)] props: Value, #[serde(default)] vars: Value, #[serde(default)] item: Value }
+fn js() -> String { "javascript".into() }
+
+/// Script test pane: run a JavaScript or JSONata snippet against sample data and return the value, logs and timing.
+async fn test_script(State(s): State<AppState>, Json(q): Json<ScriptTest>) -> Json<Value> {
+    let t0 = std::time::Instant::now();
+    let r: Result<(Value, Vec<Value>), String> = match q.language.as_str() {
+        "jsonata" => match s.engine.registry.get("data.transform") {
+            Some(a) => {
+                let ctx = aintegra_agent_sdk::AgentCtx { task_id: "script-test".into(), attempt: 1, config: json!({"expression": q.code}), vars: q.vars.clone(), props: q.props.clone(), scope: json!({}),
+                    log: Arc::new(aintegra_agent_sdk::NullSink), script: s.engine.script.clone(), tools: None };
+                a.execute(&ctx, aintegra_core::Envelope::new("script-test", q.body.clone())).await.map(|o| (o.body, vec![])).map_err(|e| e.message)
+            }
+            None => Err("JSONata is not available".into()),
+        },
+        _ => {
+            let scope = json!({"body": q.body, "headers": {}, "props": if q.props.is_null() { json!({}) } else { q.props.clone() }, "vars": if q.vars.is_null() { json!({}) } else { q.vars.clone() }, "secrets": {}, "item": q.item, "env": {}});
+            s.engine.script.eval(&q.code, scope).await.map(|o| (o.value, o.logs.into_iter().map(|(l, m)| json!({"level": l, "message": m})).collect())).map_err(|e| e.0)
+        }
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Json(match r { Ok((v, logs)) => json!({"ok": true, "value": v, "logs": logs, "ms": ms}), Err(e) => json!({"ok": false, "error": e, "ms": ms}) })
+}
+
 async fn list_deployments(State(s): State<AppState>) -> Json<Value> { Json(json!({"items": s.db.inner.read().unwrap().deployments.iter().rev().collect::<Vec<_>>()})) }
 
 // ---------- webhook ingress ----------
@@ -534,9 +685,18 @@ async fn ingress(State(s): State<AppState>, method: Method, Path(path): Path<Str
         match j.verify(tok).await { Some(id) => jwt_user = Some(id.name), None => return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid bearer token").into_response() }
     }
     let ct = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let payload = if body.is_empty() { Value::Null } else if ct.contains("json") { serde_json::from_slice(&body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into())) } else { Value::String(String::from_utf8_lossy(&body).into()) };
+    let trig_cfg = serde_json::from_value::<Workflow>(doc.clone()).ok().and_then(|w| w.trigger().map(|t| t.config.clone())).unwrap_or(Value::Null);
+    let text = || Value::String(String::from_utf8_lossy(&body).into());
+    // Non-JSON payloads are converted at the boundary (the trigger's built-in format adapter) unless `parse: false`.
+    let fmt = if ct.contains("json") { "json" } else if ct.contains("xml") { "xml" } else if ct.contains("csv") { "csv" } else if ct.contains("yaml") { "yaml" } else if ct.contains("x-www-form-urlencoded") { "form" } else { "text" };
+    let payload = if body.is_empty() { Value::Null }
+        else if fmt == "json" { serde_json::from_slice(&body).unwrap_or_else(|_| text()) }
+        else if fmt == "text" || trig_cfg.get("parse") == Some(&Value::Bool(false)) { text() }
+        else { match aintegra_agents::format::to_json(fmt, &text(), &trig_cfg) { Ok(v) => v, Err(e) => return ApiError::new(StatusCode::BAD_REQUEST, "BAD_PAYLOAD", format!("cannot read the {fmt} body: {}", e.message)).into_response() } };
     let mut hdrs: Map<String, Value> = headers.iter().filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), json!(v)))).collect();
     hdrs.remove("x-aintegra-user"); // never trust a caller-supplied identity
+    hdrs.remove("x-aintegra-depth"); hdrs.remove("x-aintegra-parent");
+    if fmt != "json" && fmt != "text" { hdrs.insert("content-type-original".into(), json!(fmt)); }
     if let Some(u) = jwt_user { hdrs.insert("x-aintegra-user".into(), json!(u)); }
     let req = match request(&s, &dep.workflow_id, &doc, dep.version, &dep.env, "webhook", payload, hdrs, false) { Ok(r) => r, Err(e) => return e.into_response() };
     let sync = req.workflow.mode == aintegra_engine::Mode::Sync;
@@ -556,13 +716,18 @@ async fn ingress(State(s): State<AppState>, method: Method, Path(path): Path<Str
 
 // ---------- executions ----------
 #[derive(Deserialize, Default)]
-struct ListQ { status: Option<String>, workflow_id: Option<String>, limit: Option<usize> }
+struct ListQ { status: Option<String>, workflow_id: Option<String>, limit: Option<usize>, offset: Option<usize>, q: Option<String> }
+/// Newest first. `q` matches the workflow name, execution id, correlation id or trigger; `offset` pages through older ones.
 async fn list_execs(State(s): State<AppState>, Query(q): Query<ListQ>) -> Json<Value> {
-    let items = s.engine.store.list_execs(|e| {
+    let needle = q.q.as_deref().map(str::to_lowercase).filter(|n| !n.is_empty());
+    let all = s.engine.store.list_execs(|e| {
         q.status.as_ref().map(|st| serde_json::to_value(e.status).ok().and_then(|v| v.as_str().map(|x| x == st)).unwrap_or(false)).unwrap_or(true)
             && q.workflow_id.as_ref().map(|w| &e.workflow_id == w).unwrap_or(true)
-    }, q.limit.unwrap_or(100).min(500));
-    Json(json!({"items": items}))
+            && needle.as_ref().map(|n| e.workflow_name.to_lowercase().contains(n) || e.id.contains(n.as_str()) || e.correlation_id.contains(n.as_str()) || e.trigger.to_lowercase().contains(n)).unwrap_or(true)
+    }, usize::MAX);
+    let (offset, limit) = (q.offset.unwrap_or(0), q.limit.unwrap_or(100).min(500));
+    let items: Vec<_> = all.iter().skip(offset).take(limit).collect();
+    Json(json!({"items": items, "total": all.len(), "offset": offset}))
 }
 async fn get_exec(State(s): State<AppState>, Path(id): Path<String>) -> R { Ok(Json(serde_json::to_value(s.engine.store.get_exec(&id).ok_or_else(|| ApiError::not_found("execution"))?).unwrap())) }
 async fn exec_tasks(State(s): State<AppState>, Path(id): Path<String>) -> R {
@@ -718,7 +883,7 @@ async fn auth(State(s): State<AppState>, req: axum::extract::Request, next: axum
     let Some(role) = role else { return ApiError::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing or invalid API token").into_response() };
     let path = req.uri().path();
     let read = req.method() == Method::GET || (req.method() == Method::POST && path.ends_with("/validate"));
-    let admin_only = path.ends_with("/reveal") || path.ends_with("/deploy") || path == "/v1/audit" || (req.method() == Method::DELETE && path.starts_with("/v1/executions/"));
+    let admin_only = path.ends_with("/reveal") || path.ends_with("/deploy") || path.ends_with("/undeploy") || path == "/v1/audit" || (req.method() == Method::DELETE && path.starts_with("/v1/executions/"));
     let need = if admin_only { Role::Admin } else if read { Role::Viewer } else { Role::Editor };
     if role < need { return ApiError::new(StatusCode::FORBIDDEN, "FORBIDDEN", format!("this action needs the {} role", if need == Role::Admin { "admin" } else { "editor" })).into_response(); }
     ACTOR.scope(actor, next.run(req)).await

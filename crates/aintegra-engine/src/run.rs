@@ -60,6 +60,15 @@ pub struct Started {
     pub handle: tokio::task::JoinHandle<ExecutionOutcome>,
 }
 
+/// Builds the run request for a workflow called by `flow.subflow` (the API layer knows where workflows,
+/// versions and variables live; the engine does not).
+pub trait SubflowLoader: Send + Sync {
+    /// `workflow` is an id or a name; `version` None means the latest published version, else the draft.
+    fn request(&self, workflow: &str, version: Option<u32>, env: &str, body: Value, headers: Map<String, Value>) -> Result<RunRequest, String>;
+}
+
+const MAX_SUBFLOW_DEPTH: u64 = 8;
+
 #[derive(Clone)]
 pub struct Engine {
     pub registry: Arc<Registry>,
@@ -67,10 +76,14 @@ pub struct Engine {
     pub hub: Arc<EventHub>,
     pub store: Arc<RunStore>,
     cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    loader: Arc<RwLock<Option<Arc<dyn SubflowLoader>>>>,
+    /// workflow/node → (consecutive failures, open until)
+    circuits: Arc<Mutex<HashMap<String, (u32, Option<Instant>)>>>,
 }
 
 struct State {
     exec_id: String,
+    env_name: String,
     wf: Workflow,
     edges: Vec<Edge>,
     use_mocks: bool,
@@ -126,8 +139,11 @@ pub fn json_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
 
 impl Engine {
     pub fn new(registry: Arc<Registry>, script: Arc<dyn ScriptRuntime>) -> Self {
-        Self { registry, script, hub: Arc::new(EventHub::new()), store: Arc::new(RunStore::new()), cancels: Default::default() }
+        Self { registry, script, hub: Arc::new(EventHub::new()), store: Arc::new(RunStore::new()), cancels: Default::default(), loader: Default::default(), circuits: Default::default() }
     }
+
+    /// Enables `flow.subflow`.
+    pub fn set_loader(&self, l: Arc<dyn SubflowLoader>) { *self.loader.write().unwrap() = Some(l); }
 
     /// Delete finished executions older than `max_age` (memory and, through `Persist`, the database).
     pub fn purge_older_than(&self, max_age: Duration) -> usize {
@@ -182,7 +198,7 @@ impl Engine {
         let edges = req.workflow.scoped_edges();
         let secrets: Map<String, Value> = req.secrets.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
         let st = Arc::new(State {
-            exec_id: exec_id.clone(), edges, use_mocks: req.use_mocks, vars: req.vars.clone(), globals: req.globals.clone(), secrets: Value::Object(secrets),
+            exec_id: exec_id.clone(), env_name: req.env.clone(), edges, use_mocks: req.use_mocks, vars: req.vars.clone(), globals: req.globals.clone(), secrets: Value::Object(secrets),
             headers: Value::Object(req.headers.clone()), props: Mutex::new(req.workflow.properties.clone()), outputs: Mutex::new(Map::new()),
             masker: Arc::new(RwLock::new(masker)), response: Mutex::new(None), started: Instant::now(), cancel, wf: req.workflow.clone(),
         });
@@ -288,7 +304,11 @@ impl Engine {
         ev(Level::Info, EventKind::TaskScheduled, json!({"agent_type": node.type_id, "label": node.label, "iteration": cx.iteration, "parent": cx.parent}));
         ev(Level::Info, EventKind::TaskStarted, json!({"attempt": 1}));
 
-        let raw = self.registry.get(&node.type_id).map(|a| a.descriptor().raw_config_keys).unwrap_or_default();
+        let raw = match node.type_id.as_str() {
+            // loop conditions are evaluated once per iteration, not up front
+            "flow.loop" | "flow.split" => vec!["while".to_string(), "until".to_string()],
+            t => self.registry.get(t).map(|a| a.descriptor().raw_config_keys).unwrap_or_default(),
+        };
         let masker = st.masker.clone();
         let mut decision = None;
         let mut is_mock = false;
@@ -312,7 +332,7 @@ impl Engine {
                     decision = Some(b);
                     Ok(env.with_body(env.body.clone()).tap(|e| { e.attributes.insert("decision".into(), json!(b)); }))
                 }
-                "flow.loop" => self.clone().run_loop(&st, node, &cfg, env.clone(), &child_cx).await,
+                "flow.loop" | "flow.split" => self.clone().run_loop(&st, node, &cfg, env.clone(), &child_cx).await,
                 "flow.try" => self.clone().run_try(&st, node, env.clone(), &child_cx).await,
                 "flow.parallel" => self.clone().run_parallel(&st, node, env.clone(), &child_cx).await,
                 _ => {
@@ -323,6 +343,13 @@ impl Engine {
                         let data = match (&m.data, &node.output_schema) { (Value::Null, Some(sc)) => aintegra_catalog::mock_from_schema(sc), (Value::Object(o), Some(sc)) if o.is_empty() => aintegra_catalog::mock_from_schema(sc), (d, _) => d.clone() };
                         return Ok(env.with_body(data));
                     }
+                    if node.type_id == "flow.subflow" { return self.clone().run_subflow(&st, node, &cfg, env.clone()).await; }
+                    let breaker = node.circuit.as_ref().map(|c| (format!("{}/{}", st.wf.id, node.id), c.clone()));
+                    if let Some((key, _)) = &breaker {
+                        if let Some((_, Some(until))) = self.circuits.lock().unwrap().get(key) {
+                            if Instant::now() < *until { return Err(shape("CIRCUIT_OPEN", format!("circuit open after repeated failures; retry in {} ms", until.saturating_duration_since(Instant::now()).as_millis()), &node.id)); }
+                        }
+                    }
                     let agent = self.registry.get(&node.type_id).ok_or_else(|| shape("AGENT_UNAVAILABLE", format!("agent type `{}` is not available", node.type_id), &node.id))?;
                     let policy = node.retry.clone();
                     let max = policy.as_ref().map(|p| p.max_attempts.max(1)).unwrap_or(1);
@@ -332,7 +359,13 @@ impl Engine {
                         attempts = attempt;
                         if attempt > 1 {
                             let p = policy.as_ref().unwrap();
-                            let wait = if p.backoff.as_deref() == Some("exponential") { p.backoff_ms.saturating_mul(1 << (attempt - 2).min(10)) } else { p.backoff_ms };
+                            let exp = p.backoff_ms.saturating_mul(1 << (attempt - 2).min(10));
+                            let wait = match p.backoff.as_deref() {
+                                Some("exponential") => exp,
+                                // full jitter: a random wait between half and one and a half times the exponential delay
+                                Some("jitter") => { let r = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) % 1000) as u64; exp / 2 + exp * r / 1000 }
+                                _ => p.backoff_ms,
+                            };
                             ev(Level::Warn, EventKind::TaskRetry, json!({"attempt": attempt, "wait_ms": wait, "after": last.as_ref().map(|e| e.message.clone())}));
                             tokio::time::sleep(Duration::from_millis(wait)).await;
                         }
@@ -350,9 +383,15 @@ impl Engine {
                             _ = cancel.wait_for(|c| *c) => Err(AgentError::new("CANCELLED", "execution cancelled")),
                         };
                         match r {
-                            Ok(o) => return Ok(o),
+                            Ok(o) => { if let Some((key, _)) = &breaker { self.circuits.lock().unwrap().remove(key); } return Ok(o) }
                             Err(e) => { let again = e.retryable && attempt < max; last = Some(e); if !again { break; } }
                         }
+                    }
+                    if let Some((key, c)) = &breaker {
+                        let mut m = self.circuits.lock().unwrap();
+                        let ent = m.entry(key.clone()).or_insert((0, None));
+                        ent.0 += 1;
+                        if ent.0 >= c.threshold.max(1) { *ent = (0, Some(Instant::now() + Duration::from_millis(c.cooldown_ms))); }
                     }
                     Err(last.unwrap().into_shape(Some(node.id.clone())))
                 }
@@ -407,31 +446,105 @@ impl Engine {
         }
     }
 
+    /// Evaluates a raw JavaScript condition for `while` / `until` loops.
+    async fn condition(&self, st: &State, code: &Value, body: &Value, index: usize, node: &Node) -> Result<bool, ErrorShape> {
+        let code = match code { Value::String(c) => c.trim().trim_start_matches("{{").trim_end_matches("}}").to_string(), Value::Bool(b) => return Ok(*b), _ => return Err(shape("CONFIG_ERROR", "loop condition must be a JavaScript expression", &node.id)) };
+        let scope = json!({"body": body, "index": index, "item": body, "headers": st.headers, "props": Value::Object(st.props.lock().unwrap().clone()), "vars": st.vars, "secrets": {}, "env": {}});
+        let out = self.script.eval(&code, scope).await.map_err(|e| shape("SCRIPT_ERROR", format!("loop condition: {}", e.0), &node.id))?;
+        Ok(truthy(&out.value))
+    }
+
+    /// For-each (`items`, optionally `concurrency` > 1; `flow.split` defaults to 8) or condition loop (`while` / `until`).
+    /// `aggregate`: collect (array, default), merge (objects), concat (arrays), count, first, last.
     async fn run_loop(self, st: &Arc<State>, node: &Node, cfg: &Value, env: Envelope, cx: &Cx) -> Res {
+        let max = cfg.get("max_iterations").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(1000) as usize;
+        let cont = cfg.get("continue_on_error").map(truthy).unwrap_or(false);
+        let scope = node.children.clone();
+        let entry = st.wf.entry(&scope, &st.edges);
+        // condition loop: the body feeds itself until the condition says stop
+        if let Some((cond, until)) = cfg.get("while").map(|c| (c.clone(), false)).or_else(|| cfg.get("until").map(|c| (c.clone(), true))) {
+            let mut body = env.body.clone();
+            let mut i = 0usize;
+            loop {
+                if !until && !self.condition(st, &cond, &body, i, node).await? { break; }
+                if i >= max { return Err(shape("LOOP_LIMIT", format!("condition still true after max_iterations {max}"), &node.id)); }
+                let icx = Cx { parent: cx.parent.clone(), iteration: Some(i), scope: json!({"item": body.clone(), "index": i}) };
+                if let Some(e) = &entry { body = self.clone().walk(st.clone(), scope.clone(), Some(e.clone()), env.with_body(body.clone()), icx).await?.body; }
+                i += 1;
+                if until && self.condition(st, &cond, &body, i, node).await? { break; }
+            }
+            return Ok(env.with_body(body));
+        }
         let items = match cfg.get("items").or_else(|| cfg.get("collection")) {
             Some(Value::Array(a)) => a.clone(),
             Some(Value::Null) | None => match &env.body { Value::Array(a) => a.clone(), _ => return Err(shape("CONFIG_ERROR", "loop `items` must resolve to an array", &node.id)) },
             Some(_) => return Err(shape("CONFIG_ERROR", "loop `items` must resolve to an array", &node.id)),
         };
-        let max = cfg.get("max_iterations").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(1000) as usize;
         if items.len() > max { return Err(shape("LOOP_LIMIT", format!("{} items exceed max_iterations {}", items.len(), max), &node.id)); }
-        let cont = cfg.get("continue_on_error").map(truthy).unwrap_or(false);
-        let scope = node.children.clone();
-        let entry = st.wf.entry(&scope, &st.edges);
-        let mut results = Vec::with_capacity(items.len());
-        for (i, item) in items.into_iter().enumerate() {
+        let default_conc = if node.type_id == "flow.split" { 8 } else { 1 };
+        let conc = cfg.get("concurrency").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(default_conc).clamp(1, 64) as usize;
+        let runs = items.into_iter().enumerate().map(|(i, item)| {
+            let (me, st, scope, entry) = (self.clone(), st.clone(), scope.clone(), entry.clone());
             let icx = Cx { parent: cx.parent.clone(), iteration: Some(i), scope: json!({"item": item.clone(), "index": i}) };
             let input = env.with_body(item);
-            match &entry {
-                None => results.push(input.body),
-                Some(e) => match self.clone().walk(st.clone(), scope.clone(), Some(e.clone()), input, icx).await {
-                    Ok(o) => results.push(o.body),
-                    Err(err) if cont && err.code != "CANCELLED" => results.push(json!({"error": err})),
-                    Err(err) => return Err(err),
-                },
+            async move {
+                match entry { None => Ok(input.body), Some(e) => me.walk(st, scope, Some(e), input, icx).await.map(|o| o.body) }
+            }
+        });
+        use futures::StreamExt;
+        let outcomes: Vec<Result<Value, ErrorShape>> = futures::stream::iter(runs).buffered(conc).collect().await;
+        let mut results = Vec::with_capacity(outcomes.len());
+        for r in outcomes {
+            match r {
+                Ok(v) => results.push(v),
+                Err(err) if cont && err.code != "CANCELLED" => results.push(json!({"error": err})),
+                Err(err) => return Err(err),
             }
         }
-        Ok(env.with_body(Value::Array(results)))
+        let out = match cfg.get("aggregate").and_then(|v| v.as_str()).unwrap_or("collect") {
+            "merge" => { let mut m = Map::new(); for r in &results { if let Value::Object(o) = r { for (k, v) in o { m.insert(k.clone(), v.clone()); } } } Value::Object(m) }
+            "concat" => Value::Array(results.iter().flat_map(|r| match r { Value::Array(a) => a.clone(), other => vec![other.clone()] }).collect()),
+            "count" => json!({"count": results.len()}),
+            "first" => results.first().cloned().unwrap_or(Value::Null),
+            "last" => results.last().cloned().unwrap_or(Value::Null),
+            "collect" => Value::Array(results),
+            other => return Err(shape("CONFIG_ERROR", format!("unknown aggregate `{other}` (collect, merge, concat, count, first, last)"), &node.id)),
+        };
+        Ok(env.with_body(out))
+    }
+
+    /// Calls another workflow as a child execution. `wait: false` returns at once with the child's execution id.
+    async fn run_subflow(self, st: &Arc<State>, node: &Node, cfg: &Value, env: Envelope) -> Res {
+        let loader = self.loader.read().unwrap().clone().ok_or_else(|| shape("AGENT_UNAVAILABLE", "sub-workflow calls are not available here", &node.id))?;
+        let target = cfg.get("workflow").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).ok_or_else(|| shape("CONFIG_ERROR", "`workflow` is required", &node.id))?;
+        let depth = st.headers.get("x-aintegra-depth").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(0) + 1;
+        if depth > MAX_SUBFLOW_DEPTH { return Err(shape("SUBFLOW_DEPTH", format!("sub-workflow calls nested deeper than {MAX_SUBFLOW_DEPTH}"), &node.id)); }
+        let version = cfg.get("version").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).map(|v| v as u32);
+        let wait = cfg.get("wait").map(truthy).unwrap_or(true);
+        let body = cfg.get("body").cloned().unwrap_or_else(|| env.body.clone());
+        let mut headers = Map::new();
+        headers.insert("x-aintegra-depth".into(), json!(depth));
+        headers.insert("x-aintegra-parent".into(), json!(st.exec_id));
+        let mut req = loader.request(target, version, &st.env_name, body, headers).map_err(|e| shape("SUBFLOW_NOT_FOUND", e, &node.id))?;
+        req.trigger = format!("subflow:{}", st.exec_id);
+        req.use_mocks = st.use_mocks;
+        req.correlation_id = env.correlation_id.clone();
+        let started = self.start(req);
+        let child = started.execution_id.clone();
+        self.hub.append(&st.exec_id, None, Some(node.id.clone()), Level::Info, EventKind::TaskLog, json!({"message": format!("started sub-workflow execution {child}"), "child_execution_id": child}));
+        if !wait { return Ok(env.with_body(json!({"execution_id": child, "status": "running"}))); }
+        let mut cancel = st.cancel.clone();
+        let outcome = tokio::select! {
+            o = started.handle => o.map_err(|e| shape("ENGINE", e.to_string(), &node.id))?,
+            _ = cancel.wait_for(|c| *c) => { self.cancel(&child); return Err(shape("CANCELLED", "execution cancelled", &node.id)); }
+        };
+        match outcome.status {
+            ExecStatus::Succeeded => { let mut out = env.with_body(outcome.output); out.attributes.insert("subflow".into(), json!({"execution_id": child})); Ok(out) }
+            _ => {
+                let e = outcome.error.unwrap_or_else(|| shape("FAILED", "sub-workflow did not succeed", &node.id));
+                Err(AgentError::new("SUBFLOW_FAILED", format!("sub-workflow `{target}` failed ({child})")).caused_by(e.code, e.message).with_details(json!({"child_execution_id": child})).into_shape(Some(node.id.clone())))
+            }
+        }
     }
 
     async fn run_try(self, st: &Arc<State>, node: &Node, env: Envelope, cx: &Cx) -> Res {

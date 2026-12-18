@@ -5,25 +5,31 @@ import { api, sse, type ExecEvent, type ExecSummary, type TaskRun } from '../api
 export function Executions({ id }: { id?: string }) {
   const [items, setItems] = useState<ExecSummary[]>([])
   const [status, setStatus] = useState('')
-  const load = () => api.get('/v1/executions' + (status ? `?status=${status}` : '')).then(r => setItems(r.items))
-  useEffect(() => { load() }, [status])
+  const [q, setQ] = useState('')
+  const [total, setTotal] = useState(0)
+  const [limit, setLimit] = useState(50)
+  const qs = () => { const p = new URLSearchParams({ limit: String(limit) }); if (status) p.set('status', status); if (q.trim()) p.set('q', q.trim()); return p }
+  const load = () => api.get('/v1/executions?' + qs()).then(r => { setItems(r.items); setTotal(r.total ?? r.items.length) })
+  useEffect(() => { const t = window.setTimeout(load, q ? 250 : 0); return () => clearTimeout(t) }, [status, q, limit])
   useEffect(() => { // live list: any execution status change triggers a refresh
     const es = sse('/v1/executions/stream')
     let t: number | undefined
     es.addEventListener('execution', () => { clearTimeout(t); t = window.setTimeout(load, 150) })
     return () => es.close()
-  }, [status])
+  }, [status, q, limit])
   return (
     <div className="split">
       <section className="list">
         <div className="row"><h1>Executions</h1><span className="grow" />
-          <select value={status} onChange={e => setStatus(e.target.value)}><option value="">all</option><option>running</option><option>succeeded</option><option>failed</option><option>cancelled</option></select></div>
-        {items.length === 0 && <p className="empty">No executions yet. Run a workflow from the designer.</p>}
+          <select value={status} onChange={e => { setStatus(e.target.value); setLimit(50) }}><option value="">all</option><option>running</option><option>succeeded</option><option>failed</option><option>cancelled</option></select></div>
+        <input className="search" placeholder="Search workflow, id, correlation id or trigger…" value={q} onChange={e => { setQ(e.target.value); setLimit(50) }} />
+        {items.length === 0 && <p className="empty">{q || status ? 'No execution matches this filter.' : 'No executions yet. Run a workflow from the designer.'}</p>}
         {items.map(e => (
           <a key={e.id} href={`#/executions/${e.id}`} className={'xrow' + (e.id === id ? ' on' : '')}>
             <span className={'badge ' + e.status}>{e.status}</span><b>{e.workflow_name || e.workflow_id}</b>
             <span className="muted">{e.trigger}{e.uses_mocks ? ' · mock' : ''} · {e.duration_ms != null ? e.duration_ms + ' ms' : '…'}</span>
             <span className="muted">{new Date(e.started_at).toLocaleTimeString()}</span></a>))}
+        {items.length < total && <button className="more" onClick={() => setLimit(l => l + 50)}>Show more ({total - items.length} left)</button>}
       </section>
       <section className="detail">{id ? <Detail key={id} id={id} /> : <p className="empty">Select an execution to see its tasks and logs.</p>}</section>
     </div>
@@ -77,7 +83,8 @@ function Detail({ id }: { id: string }) {
     <div>
       <div className="row"><h2>{ex.workflow_name}</h2><span className={'badge ' + ex.status}>{ex.status}</span><span className="muted">v{ex.version} · {ex.env} · {ex.trigger}</span>
         <span className="grow" />{ex.status === 'running' ? <button className="danger" onClick={cancel}>Cancel</button> : <button onClick={rerun}>Run again with the same input</button>}</div>
-      {ex.error && <p className="error">{ex.error.code}: {ex.error.message}</p>}
+      {ex.error && <ErrorView e={ex.error} />}
+      {ex.trigger.startsWith('subflow:') && <p className="muted">Called by <a href={`#/executions/${ex.trigger.slice(8)}`}>execution {ex.trigger.slice(8, 16)}</a></p>}
       <div className="row play">
         <button onClick={() => { if (at == null || at >= total) setAt(0); setPlaying(p => !p) }}>{playing ? 'Pause' : 'Replay'}</button>
         <input type="range" min={0} max={total} step={1} value={at ?? total} onChange={e => { setPlaying(false); setAt(+e.target.value) }} />
@@ -94,7 +101,8 @@ function Detail({ id }: { id: string }) {
                 <td className="muted">{t.agent_type}</td><td className="muted">{t.attempt > 1 ? `${t.attempt} tries · ` : ''}{t.duration_ms ?? '…'} ms</td></tr>))}
           </tbody></table>
           {cur && <div className="io"><h3>{cur.label}</h3>
-            {cur.error && <p className="error">{cur.error.code}: {cur.error.message}</p>}
+            {cur.error && <ErrorView e={cur.error} />}
+            {cur.output?.execution_id && cur.agent_type === 'flow.subflow' && <p><a href={`#/executions/${cur.output.execution_id}`}>Open the called execution</a></p>}
             <h4>Input</h4><pre>{JSON.stringify(cur.input, null, 2)}</pre><h4>Output</h4><pre>{JSON.stringify(cur.output, null, 2)}</pre></div>}
         </div>
         <div>
@@ -107,6 +115,14 @@ function Detail({ id }: { id: string }) {
       </div>
     </div>
   )
+}
+
+/** An error with its cause chain and, for a failed sub-workflow, a link to the execution that failed. */
+function ErrorView({ e }: { e: any }) {
+  const child = e.details?.child_execution_id
+  return <div className="error">{e.code}: {e.message}
+    {e.cause?.length > 0 && <ul className="cause">{e.cause.map((c: any, i: number) => <li key={i}>caused by {c.code}: {c.message}</li>)}</ul>}
+    {child && <div><a href={`#/executions/${child}`}>Open the failed sub-workflow execution</a></div>}</div>
 }
 
 function summ(e: ExecEvent) {

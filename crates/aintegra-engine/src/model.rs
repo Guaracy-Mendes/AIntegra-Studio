@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
-pub const CONTROL_TYPES: &[&str] = &["flow.decision", "flow.loop", "flow.try", "flow.parallel"];
+pub const CONTROL_TYPES: &[&str] = &["flow.decision", "flow.loop", "flow.split", "flow.try", "flow.parallel", "flow.subflow"];
+/// Containers whose children run as a sub-graph.
+pub const CONTAINER_TYPES: &[&str] = &["flow.loop", "flow.split", "flow.try", "flow.parallel"];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +27,16 @@ pub struct MockCfg {
     #[serde(default)] pub data: Value,
 }
 
+/// Circuit breaker for a task: after `threshold` consecutive failed runs the task fails fast with
+/// `CIRCUIT_OPEN` for `cooldown_ms`, then one call is let through again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CircuitCfg {
+    #[serde(default = "five")] pub threshold: u32,
+    #[serde(default = "thirty_s")] pub cooldown_ms: u64,
+}
+fn five() -> u32 { 5 }
+fn thirty_s() -> u64 { 30_000 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,
@@ -39,6 +51,7 @@ pub struct Node {
     #[serde(default)] pub retry: Option<RetryPolicy>,
     #[serde(default)] pub timeout_ms: Option<u64>,
     #[serde(default)] pub mock: Option<MockCfg>,
+    #[serde(default)] pub circuit: Option<CircuitCfg>,
     /// Optional JSON Schemas: when present, the task input / output is validated against them.
     #[serde(default)] pub input_schema: Option<Value>,
     #[serde(default)] pub output_schema: Option<Value>,
@@ -132,8 +145,10 @@ impl Workflow {
                 if let Some(sc) = sc { if let Err(e) = jsonschema::validator_for(sc) { out.push(issue("error", Some(&n.id), format!("{k} is not a valid JSON Schema: {e}"))); } }
             }
             if let Some(a) = reg.get(&n.type_id) { if let Err(es) = a.validate(&n.config) { for e in es { out.push(issue("error", Some(&n.id), e)); } } }
+            if n.type_id == "flow.subflow" && n.config.get("workflow").and_then(|v| v.as_str()).unwrap_or("").is_empty() { out.push(issue("error", Some(&n.id), "`workflow` (id or name of the workflow to call) is required".into())); }
+            if n.type_id == "flow.subflow" && n.config.get("workflow").and_then(|v| v.as_str()) == Some(self.id.as_str()) && !self.id.is_empty() { out.push(issue("warning", Some(&n.id), "the workflow calls itself; recursion stops at depth 8".into())); }
             for c in &n.children { if self.node(c).is_none() { out.push(issue("error", Some(&n.id), format!("child `{c}` does not exist"))); } }
-            if matches!(n.type_id.as_str(), "flow.loop" | "flow.try") && n.children.is_empty() { out.push(issue("warning", Some(&n.id), "container has no children".into())); }
+            if matches!(n.type_id.as_str(), "flow.loop" | "flow.split" | "flow.try") && n.children.is_empty() && n.config.get("while").is_none() { out.push(issue("warning", Some(&n.id), "container has no children".into())); }
         }
         let ids: HashSet<&String> = self.nodes.iter().map(|n| &n.id).collect();
         for e in &self.edges { if !ids.contains(&e.from) || !ids.contains(&e.to) { out.push(issue("error", None, format!("edge {} → {} references an unknown node", e.from, e.to))); } }

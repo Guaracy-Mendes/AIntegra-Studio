@@ -17,9 +17,9 @@ pub struct WorkflowRec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Variable {
-    pub id: String, pub name: String,
-    /// `global` or a workflow id (local variable).
-    pub scope: String, pub secure: bool,
+    #[serde(default)] pub id: String, pub name: String,
+    /// `global`, `env:<name>` or a workflow id (local variable).
+    #[serde(default = "global_scope")] pub scope: String, #[serde(default)] pub secure: bool,
     #[serde(default)] pub description: String,
     pub value: Value,
     #[serde(default)] pub updated_at: Option<DateTime<Utc>>,
@@ -144,3 +144,5 @@ impl aintegra_catalog::CatalogLookup for Db {
         }
     }
 }
+
+fn global_scope() -> String { "global".into() }

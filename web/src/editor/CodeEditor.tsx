@@ -7,8 +7,14 @@ import editorWorker from 'monaco-editor/editor/editor.worker?worker'
 import { javascriptDefaults } from 'monaco-editor/language/typescript/monaco.contribution'
 // @ts-ignore
 import tsWorker from 'monaco-editor/language/typescript/ts.worker?worker'
+// @ts-ignore
+import jsonWorker from 'monaco-editor/language/json/json.worker?worker'
+// @ts-ignore: registers the JSON language service (folding, validation) for the design and sample-body editors
+import 'monaco-editor/language/json/monaco.contribution'
 
-;(self as any).MonacoEnvironment = { getWorker: (_: string, label: string) => (label === 'typescript' || label === 'javascript' ? new tsWorker() : new editorWorker()) }
+;(self as any).MonacoEnvironment = {
+  getWorker: (_: string, label: string) => label === 'typescript' || label === 'javascript' ? new tsWorker() : label === 'json' ? new jsonWorker() : new editorWorker(),
+}
 loader.config({ monaco })
 
 // Script scope documented to the editor so completion knows the names (see aintegra-script).

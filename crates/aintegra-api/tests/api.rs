@@ -729,3 +729,97 @@ async fn tenants_have_separate_data_and_credentials() {
     // query strings survive the prefix
     assert_eq!(a.get(format!("{base}/t/acme/v1/executions?limit=1")).send().await.unwrap().status().as_u16(), 200);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deploy_checks_validation_mocks_and_supports_undeploy_and_restore() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"dep","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.webhook","config":{"path":"/dep-xml","method":"POST"}},
+        {"id":"m","type":"data.map","config":{"mapping":{"name":"${body.order.name}","orig":"${header.content-type-original}"}},"mock":{"enabled":true,"data":{"x":1}}},
+        {"id":"r","type":"flow.respond","config":{"body":"${body}"}}],"edges":[["t","m"],["m","r"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap().to_string();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    // mocks are refused in prod, for deployments and for manual runs
+    let (st, e) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"prod"})).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (422, Some("MOCKS_IN_PROD")), "{e}");
+    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"mocks":true,"env":"prod"})).await.0, 422);
+    let (st, d) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":1,"env":"dev"})).await;
+    assert_eq!(st, 201, "{d}");
+    // an XML webhook body reaches the tasks as JSON
+    let r = c.post(format!("{base}/hooks/dep-xml")).header("content-type", "application/xml").body("<order><name>ana</name></order>").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().await.unwrap(), json!({"name":"ana","orig":"xml"}));
+    let r = c.post(format!("{base}/hooks/dep-xml")).header("content-type", "application/xml").body("<order><name>").send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    // undeploy removes the route
+    let (st, u) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/deployments/{}/undeploy", d["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!((st, u["status"].as_str()), (200, Some("undeployed")));
+    assert_eq!(c.post(format!("{base}/hooks/dep-xml")).body("{}").send().await.unwrap().status(), 404);
+    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/deployments/{}/undeploy", d["id"].as_str().unwrap()), json!({})).await.0, 409);
+    // an invalid version cannot be deployed
+    jsend(&c, reqwest::Method::PUT, &format!("{base}/v1/workflows/{id}"), json!({"name":"dep","nodes":[{"id":"x","type":"no.such.agent"}]})).await;
+    let (_, p) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/publish"), json!({})).await;
+    let v2 = p["version"].as_u64().unwrap_or(0);
+    if v2 == 2 { assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/deploy"), json!({"version":2,"env":"dev"})).await.0, 422); }
+    // the draft can be restored from version 1, and compared with it
+    let (st, rs) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/versions/1/restore"), json!({})).await;
+    assert_eq!(st, 200, "{rs}");
+    assert_eq!(rs["draft"]["nodes"].as_array().unwrap().len(), 3);
+    let d = jget(&c, &format!("{base}/v1/workflows/{id}/diff?from=1&to=0")).await;
+    assert!(d["nodes"]["added"].as_array().unwrap().is_empty() && d["nodes"]["removed"].as_array().unwrap().is_empty(), "{d}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn script_test_pane_runs_js_and_jsonata() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/scripts/test"), json!({"code":"log.info('n is', body.n); return body.n * 2","body":{"n":4}})).await;
+    assert_eq!((r["ok"].as_bool(), r["value"].clone()), (Some(true), json!(8)), "{r}");
+    assert_eq!(r["logs"][0]["message"], "n is 4");
+    let (_, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/scripts/test"), json!({"language":"jsonata","code":"$sum(items.qty)","body":{"items":[{"qty":2},{"qty":3}]}})).await;
+    assert_eq!(r["value"], 5, "{r}");
+    let (_, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/scripts/test"), json!({"code":"throw new Error('bad')"})).await;
+    assert_eq!(r["ok"], false);
+    assert!(r["error"].as_str().unwrap().contains("bad"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn executions_page_and_search_and_subflows_run_through_the_server() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, child) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"Pricing","nodes":[{"id":"m","type":"data.map","config":{"mapping":{"total":"{{ body.qty * 10 }}","region":"${global.region}"}}}]})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"id":"","name":"region","scope":"global","value":"eu"})).await;
+    let (_, parent) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"Order","mode":"sync","nodes":[{"id":"t","type":"trigger.manual"},{"id":"c","type":"flow.subflow","config":{"workflow":"Pricing"}}],"edges":[["t","c"]]})).await;
+    let (st, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{}/run", parent["summary"]["id"].as_str().unwrap()), json!({"body":{"qty":3}})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["output"], json!({"total": 30, "region": "eu"}), "{r}");
+    let _ = child;
+    let l = jget(&c, &format!("{base}/v1/executions?q=pric")).await;
+    assert_eq!(l["total"], 1, "{l}");
+    assert!(l["items"][0]["trigger"].as_str().unwrap().starts_with("subflow:"));
+    let p = jget(&c, &format!("{base}/v1/executions?limit=1&offset=1")).await;
+    assert_eq!((p["total"].as_u64(), p["items"].as_array().unwrap().len()), (Some(2), 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn validate_checks_an_unsaved_design_and_flags_unknown_references() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"name":"region","value":"eu"})).await;
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"refs","nodes":[{"id":"t","type":"trigger.manual"}]})).await;
+    let id = w["summary"]["id"].as_str().unwrap().to_string();
+    // the posted design is checked, not the saved draft
+    let doc = json!({"nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"m","type":"data.map","config":{"mapping":{"a":"${global.region}","b":"${var.nope}","c":"${task.ghost.x}","d":"${var.nope | 'x'}","e":"${task.t.out}"}}}],
+        "edges":[["t","m"]]});
+    let (st, v) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/validate"), doc).await;
+    assert_eq!(st, 200, "{v}");
+    let warns: Vec<String> = v["issues"].as_array().unwrap().iter().filter(|i| i["node"] == "m").map(|i| i["message"].as_str().unwrap().to_string()).collect();
+    assert_eq!(warns.len(), 2, "{v}");
+    assert!(warns.iter().any(|w| w.contains("var.nope")) && warns.iter().any(|w| w.contains("task.ghost")), "{warns:?}");
+    // an empty body validates the saved draft, which has no references
+    let (_, v) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/validate"), json!({})).await;
+    assert!(v["issues"].as_array().unwrap().iter().all(|i| i["node"] != "m"), "{v}");
+}

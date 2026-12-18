@@ -49,6 +49,7 @@ impl Gen<'_> {
         self.cfg.insert(n.id.clone(), node_cfg(n));
         match n.type_id.as_str() {
             "flow.loop" => vec![json!({"split": {"id": n.id, "expression": {"simple": "${body}"}, "steps": self.inner(n, None)}})],
+            "flow.split" => vec![json!({"split": {"id": n.id, "expression": {"simple": "${body}"}, "parallelProcessing": true, "steps": self.inner(n, None)}})],
             "flow.parallel" => {
                 let incoming: Vec<&String> = self.edges.iter().filter(|e| n.children.contains(&e.from) && n.children.contains(&e.to)).map(|e| &e.to).collect();
                 let heads: Vec<String> = n.children.iter().filter(|c| !incoming.contains(c)).cloned().collect();
