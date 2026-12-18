@@ -30,6 +30,11 @@ impl EventHub {
         g.insert(execution_id.to_string(), ExecLog { events, tx: broadcast::channel(16).0 });
     }
 
+    /// A restored execution is running again: give it a full-size live channel (restored logs get a small one).
+    pub fn reopen(&self, execution_id: &str) {
+        if let Some(l) = self.logs.lock().unwrap().get_mut(execution_id) { l.tx = broadcast::channel(4096).0; }
+    }
+
     pub fn append(&self, execution_id: &str, task_run_id: Option<String>, task_id: Option<String>, level: Level, kind: EventKind, data: Value) -> ExecEvent {
         let mut g = self.logs.lock().unwrap();
         let log = g.entry(execution_id.to_string()).or_insert_with(|| ExecLog { events: vec![], tx: broadcast::channel(4096).0 });

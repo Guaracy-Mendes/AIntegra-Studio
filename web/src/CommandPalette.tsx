@@ -5,7 +5,7 @@ import { go } from './App'
 type Item = { label: string; hint: string; to: string }
 const PAGES: Item[] = [
   { label: 'Workflows', hint: 'page', to: 'workflows' }, { label: 'Executions', hint: 'page', to: 'executions' },
-  { label: 'API catalog', hint: 'page', to: 'catalog' }, { label: 'Variables', hint: 'page', to: 'variables' }, { label: 'Deployments', hint: 'page', to: 'deployments' }, { label: 'Admin', hint: 'page', to: 'admin' },
+  { label: 'API catalog', hint: 'page', to: 'catalog' }, { label: 'Variables', hint: 'page', to: 'variables' }, { label: 'Connections', hint: 'page', to: 'connections' }, { label: 'Deployments', hint: 'page', to: 'deployments' }, { label: 'Admin', hint: 'page', to: 'admin' },
 ]
 
 /** Ctrl/Cmd+K: jump to a page, a workflow or a recent execution. */

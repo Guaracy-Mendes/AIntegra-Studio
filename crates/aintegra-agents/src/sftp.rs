@@ -138,7 +138,7 @@ async fn ftp(ctx: &AgentCtx, input: Envelope) -> Result<Envelope, AgentError> {
         use rustls::pki_types::{pem::PemObject, CertificateDer};
         for c in CertificateDer::pem_slice_iter(pem.as_bytes()) { roots.add(c.map_err(|e| AgentError::config(format!("bad ca_cert: {e}")))?).map_err(|e| AgentError::config(format!("bad ca_cert: {e}")))?; }
     }
-    let cc = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions()
+    let cc = rustls::ClientConfig::builder_with_provider(crate::http::tls_provider()).with_safe_default_protocol_versions()
         .map_err(|e| AgentError::config(e.to_string()))?.with_root_certificates(roots).with_no_client_auth();
     let conn = AsyncRustlsConnector::from(tokio_rustls::TlsConnector::from(std::sync::Arc::new(cc)));
     let f = tokio::time::timeout(t, AsyncRustlsFtpStream::connect(format!("{host}:{port}"))).await.map_err(|_| to())?.map_err(ftp_err)?;

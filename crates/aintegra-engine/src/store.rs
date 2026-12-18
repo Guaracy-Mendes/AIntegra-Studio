@@ -13,6 +13,8 @@ pub trait Persist: Send + Sync {
     fn event(&self, e: &aintegra_core::ExecEvent);
     /// Executions removed by retention (tasks and events go with them).
     fn purge(&self, _ids: &[String]) {}
+    /// Latest checkpoint of an execution (`None`: delete it). Holds unmasked data: store it encrypted.
+    fn checkpoint(&self, _execution_id: &str, _data: Option<&Value>) {}
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,7 +68,7 @@ pub struct TaskRun {
 }
 
 #[derive(Default)]
-struct Inner { order: Vec<String>, execs: HashMap<String, Execution>, tasks: HashMap<String, Vec<TaskRun>> }
+struct Inner { order: Vec<String>, execs: HashMap<String, Execution>, tasks: HashMap<String, Vec<TaskRun>>, checkpoints: HashMap<String, Value> }
 
 #[derive(Default)]
 pub struct RunStore { inner: RwLock<Inner>, persist: RwLock<Option<Arc<dyn Persist>>> }
@@ -82,6 +84,12 @@ impl RunStore {
         let r = { let mut g = self.inner.write().unwrap(); let e = g.execs.get_mut(id)?; f(e); e.clone() }; if let Some(p) = self.p() { p.exec(&r); } Some(r)
     }
     pub fn get_exec(&self, id: &str) -> Option<Execution> { self.inner.read().unwrap().execs.get(id).cloned() }
+    pub fn save_checkpoint(&self, id: &str, cp: Value) { if let Some(p) = self.p() { p.checkpoint(id, Some(&cp)); } self.inner.write().unwrap().checkpoints.insert(id.to_string(), cp); }
+    pub fn drop_checkpoint(&self, id: &str) { if self.inner.write().unwrap().checkpoints.remove(id).is_some() { if let Some(p) = self.p() { p.checkpoint(id, None); } } }
+    /// Load a stored checkpoint without writing it back.
+    pub fn restore_checkpoint(&self, id: &str, cp: Value) { self.inner.write().unwrap().checkpoints.insert(id.to_string(), cp); }
+    /// Where a failed, cancelled or interrupted execution can continue from.
+    pub fn checkpoint(&self, id: &str) -> Option<Value> { self.inner.read().unwrap().checkpoints.get(id).cloned() }
     /// Newest first.
     pub fn list_execs(&self, f: impl Fn(&Execution) -> bool, limit: usize) -> Vec<Execution> {
         let g = self.inner.read().unwrap();
@@ -92,7 +100,7 @@ impl RunStore {
         let ids: Vec<String> = {
             let mut g = self.inner.write().unwrap();
             let old: Vec<String> = g.execs.values().filter(|e| e.status != ExecStatus::Running && e.ended_at.map(|t| t < cutoff).unwrap_or(false)).map(|e| e.id.clone()).collect();
-            for id in &old { g.execs.remove(id); g.tasks.remove(id); }
+            for id in &old { g.execs.remove(id); g.tasks.remove(id); g.checkpoints.remove(id); }
             g.order.retain(|i| !old.contains(i));
             old
         };
@@ -104,7 +112,7 @@ impl RunStore {
         {
             let mut g = self.inner.write().unwrap();
             match g.execs.get(id) { None => return Ok(false), Some(e) if e.status == ExecStatus::Running => return Err(()), _ => {} }
-            g.execs.remove(id); g.tasks.remove(id); g.order.retain(|i| i != id);
+            g.execs.remove(id); g.tasks.remove(id); g.checkpoints.remove(id); g.order.retain(|i| i != id);
         }
         if let Some(p) = self.p() { p.purge(&[id.to_string()]); }
         Ok(true)

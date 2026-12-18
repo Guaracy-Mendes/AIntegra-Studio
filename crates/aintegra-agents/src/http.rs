@@ -176,3 +176,9 @@ mod tests {
         assert_eq!(e.code, "CONFIG_ERROR");
     }
 }
+
+/// The rustls crypto provider for connectors that set up TLS themselves (Kafka, FTPS). *ring* rather than aws-lc-rs:
+/// it builds without cmake, which keeps offline and air-gapped builds simple. rustls 0.23.48 deprecated it only
+/// because it lacks post-quantum key exchange.
+#[allow(deprecated)]
+pub fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> { std::sync::Arc::new(rustls::crypto::ring::default_provider()) }

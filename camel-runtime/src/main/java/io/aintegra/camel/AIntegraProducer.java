@@ -2,6 +2,8 @@ package io.aintegra.camel;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.ArrayList;
+import java.util.List;
 import org.apache.camel.Exchange;
 import org.apache.camel.support.DefaultProducer;
 
@@ -23,7 +25,16 @@ public class AIntegraProducer extends DefaultProducer {
         if (m != null) {
             req.set("config", m.config(endpoint.getTask()));
             if (m.workflowId() != null) req.put("workflow_id", m.workflowId());
+            req.put("env", m.env());
         }
+        Object item = ex.getProperty("aintegraItem");
+        if (item != null) {
+            ObjectNode scope = req.putObject("scope");
+            scope.set("item", LoopAggregation.parse(String.valueOf(item)));
+            scope.put("index", ex.getProperty("aintegraIndex", 0, Integer.class));
+        }
+        String type = endpoint.getAgentType();
+        if (type.equals("flow.decision") || type.equals("flow.loop") || type.equals("flow.split")) { control(ex, type, req, m); return; }
         // db.jdbc: engines without a server-side driver (Oracle, SQL Server, …) run here; the server only resolves ${secret.x} and friends
         boolean localJdbc = false;
         if (endpoint.getAgentType().equals("db.jdbc")) {
@@ -59,5 +70,46 @@ public class AIntegraProducer extends DefaultProducer {
         JsonNode status = out.path("attributes").path("http").path("status");
         if (status.isNumber()) ex.getMessage().setHeader(Exchange.HTTP_RESPONSE_CODE, status.asInt());
         out.path("headers").fields().forEachRemaining(h -> { if (h.getValue().isTextual()) ex.getMessage().setHeader(h.getKey(), h.getValue().asText()); });
+    }
+
+    /** Exchange property for a control-flow answer; the exported route reads the same names (see aintegra-camel `prop`). */
+    static String prop(String kind, String task) {
+        return "aintegra" + Character.toUpperCase(kind.charAt(0)) + kind.substring(1) + "_" + (task == null ? "" : task).replaceAll("[^A-Za-z0-9]", "_");
+    }
+
+    /** Decisions and loops: the server evaluates conditions and resolves items with the engine's rules; the route branches on the answer. */
+    private void control(Exchange ex, String type, ObjectNode req, Manifest m) throws Exception {
+        String text = ex.getIn().getBody(String.class);
+        String task = endpoint.getTask();
+        if (type.equals("flow.decision")) {
+            JsonNode out = RuntimeBridge.bridge().execute(type, req, 30_000);
+            ex.setProperty(prop("decision", task), String.valueOf(out.path("decision").asBoolean(false)));
+            return;
+        }
+        String op = endpoint.getOp() == null ? "items" : endpoint.getOp();
+        if (op.equals("items")) {
+            req.put("op", "items");
+            JsonNode out = RuntimeBridge.bridge().execute(type, req, 30_000);
+            List<String> items = new ArrayList<>();
+            for (JsonNode item : out.path("items")) items.add(Bridge.JSON.writeValueAsString(item));
+            ex.getMessage().setBody(items);
+            return;
+        }
+        // condition loop: "start" runs before the first pass, "next" after each one
+        String indexProp = prop("loopIndex", task);
+        int index = op.equals("start") ? 0 : ex.getProperty(indexProp, 0, Integer.class) + 1;
+        ex.setProperty(indexProp, index);
+        ex.setProperty("aintegraItem", text == null ? "null" : text);
+        ex.setProperty("aintegraIndex", index);
+        boolean until = m != null && !m.config(task).has("while") && m.config(task).has("until");
+        boolean goOn;
+        if (op.equals("start") && until) goOn = true; // until: the body always runs once
+        else {
+            req.put("op", "check");
+            req.put("index", index);
+            goOn = RuntimeBridge.bridge().execute(type, req, 30_000).path("continue").asBoolean(false);
+        }
+        ex.setProperty(prop("loop", task), String.valueOf(goOn));
+        if (!goOn) { ex.removeProperty("aintegraItem"); ex.removeProperty("aintegraIndex"); } // the loop is over: no current item after it
     }
 }

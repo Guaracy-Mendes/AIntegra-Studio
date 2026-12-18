@@ -22,7 +22,7 @@ async fn build_client(cfg: &Value, brokers: Vec<String>) -> Result<rskafka::clie
             use rustls::pki_types::{pem::PemObject, CertificateDer};
             for c in CertificateDer::pem_slice_iter(pem.as_bytes()) { roots.add(c.map_err(|e| AgentError::config(format!("bad ca_cert: {e}")))?).map_err(|e| AgentError::config(format!("bad ca_cert: {e}")))?; }
         }
-        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions()
+        let cfg = rustls::ClientConfig::builder_with_provider(crate::http::tls_provider()).with_safe_default_protocol_versions()
             .map_err(|e| AgentError::config(e.to_string()))?.with_root_certificates(roots).with_no_client_auth();
         b = b.tls_config(std::sync::Arc::new(cfg));
     }

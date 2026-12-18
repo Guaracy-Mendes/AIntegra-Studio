@@ -1,0 +1,19 @@
+{
+  "name": "Control",
+  "mode": "sync",
+  "nodes": [
+    {"id": "t", "type": "trigger.webhook", "config": {"path": "/control", "method": "POST"}},
+    {"id": "d", "type": "flow.decision", "config": {"condition": "${body.go}"}},
+    {"id": "l", "type": "flow.loop", "config": {"items": "${body.items}"}, "children": ["lm"]},
+    {"id": "lm", "type": "data.map", "config": {"mapping": {"v": "{{ body * 10 }}", "i": "${index}"}}},
+    {"id": "s", "type": "flow.split", "config": {"aggregate": "count"}, "children": ["sm"]},
+    {"id": "sm", "type": "data.map", "config": {"mapping": {"x": "${body.v}"}}},
+    {"id": "prep", "type": "data.map", "config": {"mapping": {"n": 0, "count": "${body.count}"}}},
+    {"id": "w", "type": "flow.loop", "config": {"while": "body.n < 3"}, "children": ["inc"]},
+    {"id": "inc", "type": "data.script", "config": {"script": "return { n: body.n + 1, count: body.count }"}},
+    {"id": "call", "type": "flow.subflow", "config": {"workflow": "Pricing"}},
+    {"id": "r", "type": "flow.respond", "config": {"status": 200, "body": "${body}"}},
+    {"id": "no", "type": "flow.respond", "config": {"status": 200, "body": {"skipped": true}}}
+  ],
+  "edges": [["t", "d"], ["d", "l", "true"], ["d", "no", "false"], ["l", "s"], ["s", "prep"], ["prep", "w"], ["w", "call"], ["call", "r"]]
+}

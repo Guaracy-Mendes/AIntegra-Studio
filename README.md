@@ -4,6 +4,7 @@
 
 Agentic integration platform (iPaaS). Every workflow task is an agent exchanging a canonical JSON envelope.
 
+- `docs/RUNBOOK.md` — step-by-step local deployment (build, configure, run, verify, back up, troubleshoot)
 - `docs/PRD.md`, `docs/IMPLEMENTATION_PLAN.md` — product and plan
 - `mockup/index.html` — offline clickable UI mockup (open directly in a browser)
 - `crates/` — Rust workspace
@@ -15,7 +16,7 @@ Agentic integration platform (iPaaS). Every workflow task is an agent exchanging
   - `aintegra-catalog` OpenAPI import, version diff (breaking changes), mock data, `api.catalog` agent
   - `aintegra-camel` Camel YAML-DSL route bundle export (control flow → EIPs, agents → `aintegra:` component)
   - `aintegra-api` axum REST + SSE + webhook ingress
-- `schemas/` generated JSON Schemas / agent catalog; `db/migrations/` Postgres schema (not wired yet — stores are in-memory)
+- `schemas/` generated JSON Schemas / agent catalog; `db/migrations/` PostgreSQL schema (applied on start when `DATABASE_URL` is set)
 
 ## Run
 
@@ -33,7 +34,7 @@ Quick try:
 
 Without `DATABASE_URL` everything is in memory. With it, the API applies `db/migrations` on start, writes every change
 through an ordered background writer, and restores workflows, versions, variables, deployments, catalogs and recent
-executions (with tasks and logs) on boot. Secure variables are AES-256-GCM encrypted (`AINTEGRA_MASTER_KEY`, or a
+executions (with tasks and logs) on boot, and continues executions a crash interrupted (see Crash recovery below). Secure variables are AES-256-GCM encrypted (`AINTEGRA_MASTER_KEY`, or a
 generated `.aintegra-master.key` — back it up).
 
     docker compose up -d postgres        # or: podman run -p 5432:5432 -e POSTGRES_USER=aintegra -e POSTGRES_PASSWORD=aintegra -e POSTGRES_DB=aintegra pgvector/pgvector:pg17
@@ -73,10 +74,10 @@ Set `AINTEGRA_API_TOKEN` (admin) to require `Authorization: Bearer <token>` on `
 
 Pages: workflows list, designer (React Flow canvas, agent palette, config window, validate/publish/run),
 executions (live task tree + streamed log, step replay), API catalog (OpenAPI upload, versions, mock data),
-variables (secure values, audited reveal), deployments (version → environment, change summary, Camel bundle).
+variables (secure values, audited reveal), connections (shared endpoints and credentials, test button), deployments (version → environment, change summary, Camel bundle).
 
 Designer: a single click selects a task and a double click opens its settings window (drag, resize, maximize, Esc closes).
-Delete removes the selected task, Ctrl+Z / Ctrl+Y undo and redo, Ctrl+C / Ctrl+V copy a task, Ctrl+S saves. The palette has a search box.
+Delete removes the selected task, Ctrl+Z / Ctrl+Y undo and redo, Ctrl+C / Ctrl+V copy a task, Ctrl+S saves (also while typing in a field). The palette has a search box.
 The design is validated as you edit: tasks with problems get a badge, and `${var.x}`, `${global.x}`, `${secret.x}` or `${task.x}` references
 that match nothing are flagged. The Versions window compares any published version with the draft and restores it as the draft, and the JSON
 button edits the whole design as text. Script and JSONata editors have a test pane that runs the code against a sample body
@@ -100,10 +101,33 @@ Flow control also covers `flow.split` (split / aggregate, concurrent by default,
 fire and forget; depth is limited to 8), a per-task circuit breaker (`circuit: {threshold, cooldown_ms}`) and jittered retry backoff.
 Deploying validates the version first and refuses mocks in `prod`. Webhooks convert XML, CSV, YAML and form bodies to JSON unless the trigger sets `parse: false`.
 
-Known gaps: the Camel export has no equivalent for `while` / `until` loops (it splits over `items`), and sub-workflow calls from Camel go
-through the agent bridge. There is no connections manager yet (connection settings live in task config and variables), no resume of
-executions interrupted by a crash, no WebSocket stream (SSE only) or ETags, no visual request/response mapper and no `${` autocomplete
-in the editors.
+The Camel export covers the same control flow as the engine: decisions are evaluated by the server (`aintegra:flow.decision`), for-each and
+split loops iterate over the resolved `items` with the same aggregation modes (`aintegraAgg_*` strategies), and `while` / `until` loops
+become a Camel `loop` with `doWhile` whose condition is checked by the server each round. `scripts/camel-e2e.sh` runs the same workflow in
+the engine and in Camel and compares the answers.
+
+- **Connections:** the Connections page (`/v1/connections`) keeps named endpoints and credentials: a database URL, a broker list, an API
+  base URL with its `Authorization` header, SMTP, LDAP, SFTP, LLM or AWS settings. A task sets `"connection": "<name>"` (the designer has a
+  picker) and the connection fills every setting the task leaves empty; a relative task `url` is joined to the connection's `base_url`.
+  Secret settings are encrypted at rest, masked in every response and reach the task as `${secret.conn_<name>_<key>}`, resolved only when
+  it runs. "Test" runs `SELECT 1`, `PING` or an HTTP GET where the kind supports it, otherwise a TCP connect. A connection in use cannot be
+  deleted or renamed. GitOps snapshots carry connections without their secret values.
+- **Crash recovery:** the engine checkpoints each execution after the trigger and after every top-level task (encrypted, table
+  `checkpoint`). When the server starts with `DATABASE_URL` and finds executions that were still running, it continues them from the
+  last checkpoint (set `AINTEGRA_RESUME=false` to mark them failed with `INTERRUPTED` instead). A failed execution can also be run again
+  from the failed task, keeping the earlier tasks' results: `POST /v1/executions/{id}/resume`, or "Run again from the failed task" in the UI.
+- **Live streams:** besides SSE, `GET /v1/executions/ws` and `/v1/executions/{id}/ws` stream the same events over WebSocket
+  (`?after=<seq>`, `task=<id>`, `level=<level>` filters).
+- **Safe concurrent edits:** `GET /v1/workflows/{id}` returns an `ETag` (and `If-None-Match` gives `304`); `PUT` with `If-Match` answers
+  `412 STALE_WRITE` when someone saved in between. The designer sends it and asks whether to overwrite or reload.
+- **Idempotency:** `Idempotency-Key` on `POST /v1/workflows/{id}/run` and on webhook calls returns the first answer again for 24 hours
+  (header `idempotent-replay: true`); a duplicate that arrives while the first is still running gets `409 IN_PROGRESS`.
+- **Visual mapper:** "Map data…" in a task's settings window links fields of the last run's input (or an earlier task's output, or pasted
+  JSON) to task settings or to the fields of a Map task's new body, and output fields to properties. Each link stays an editable expression
+  with a default value or a number/text/boolean conversion, and the preview resolves it against the sample on the server
+  (`GET /v1/workflows/{id}/samples`, `POST /v1/expressions/preview`; secrets come back masked).
+- **`${` completion:** expression fields and the code editors suggest properties, variables (global, workflow, secret), task outputs and
+  input fields as you type `${`; a missing variable or secret can be created from the list.
 
 GitOps: `GET /v1/gitops/export` and `POST /v1/gitops/import` move workflow drafts and non-secure variables as one JSON snapshot; `scripts/gitops.sh export|import <dir>` keeps them as files in a git directory.
 

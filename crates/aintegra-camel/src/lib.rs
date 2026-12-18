@@ -30,7 +30,9 @@ impl Gen<'_> {
                 };
                 let (yes, no) = (branch(self, &["true", "yes", "y"]), branch(self, &["false", "no", "n", "else"]));
                 self.cfg.insert(node.id.clone(), node_cfg(&node));
-                out.push(json!({"choice": {"when": [{"simple": format!("${{exchangeProperty.aintegra.decision.{}}}", node.id), "steps": yes}], "otherwise": {"steps": no}}}));
+                // the server evaluates the condition (same rules as the engine) and the runtime keeps the answer in an exchange property
+                out.push(self.control_call(&node, None));
+                out.push(json!({"choice": {"id": node.id, "when": [{"simple": format!("${{exchangeProperty.{}}} == 'true'", prop("decision", &node.id)), "steps": yes}], "otherwise": {"steps": no}}}));
                 break; // branches own the rest of the flow
             }
             out.extend(self.node_steps(&node));
@@ -48,8 +50,27 @@ impl Gen<'_> {
     fn node_steps(&mut self, n: &Node) -> Vec<Value> {
         self.cfg.insert(n.id.clone(), node_cfg(n));
         match n.type_id.as_str() {
-            "flow.loop" => vec![json!({"split": {"id": n.id, "expression": {"simple": "${body}"}, "steps": self.inner(n, None)}})],
-            "flow.split" => vec![json!({"split": {"id": n.id, "expression": {"simple": "${body}"}, "parallelProcessing": true, "steps": self.inner(n, None)}})],
+            "flow.loop" | "flow.split" if n.config.get("while").is_some() || n.config.get("until").is_some() => {
+                // condition loop: the body feeds itself; the server answers "go on?" before the first pass (while) and after each one
+                let mut steps = self.inner(n, None);
+                steps.push(self.control_call(n, Some("next")));
+                vec![self.control_call(n, Some("start")),
+                     json!({"loop": {"id": n.id, "doWhile": true, "expression": {"simple": format!("${{exchangeProperty.{}}} == 'true'", prop("loop", &n.id))}, "steps": steps}})]
+            }
+            "flow.loop" | "flow.split" => {
+                // for-each: the server resolves `items`; results are combined like the engine does (`aggregate`, `continue_on_error`)
+                let num = |k: &str| n.config.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                let parallel = n.type_id == "flow.split" && num("concurrency").map(|c| c > 1).unwrap_or(true) || num("concurrency").map(|c| c > 1).unwrap_or(false);
+                let agg = n.config.get("aggregate").and_then(|v| v.as_str()).unwrap_or("collect");
+                let cont = n.config.get("continue_on_error").map(|v| v == &json!(true) || v == &json!("true")).unwrap_or(false);
+                // each pass remembers its item and index for `${item}` / `${index}` in the tasks inside
+                let mut steps = vec![json!({"setProperty": {"name": "aintegraItem", "simple": "${body}"}}), json!({"setProperty": {"name": "aintegraIndex", "simple": "${exchangeProperty.CamelSplitIndex}"}})];
+                steps.extend(self.inner(n, None));
+                let mut split = json!({"id": n.id, "expression": {"simple": "${body}"}, "aggregationStrategy": format!("aintegraAgg_{agg}{}", if cont { "_cont" } else { "" }),
+                                       "stopOnException": !cont, "steps": steps});
+                if parallel { split["parallelProcessing"] = json!(true); }
+                vec![self.control_call(n, Some("items")), json!({"split": split})]
+            }
             "flow.parallel" => {
                 let incoming: Vec<&String> = self.edges.iter().filter(|e| n.children.contains(&e.from) && n.children.contains(&e.to)).map(|e| &e.to).collect();
                 let heads: Vec<String> = n.children.iter().filter(|c| !incoming.contains(c)).cloned().collect();
@@ -75,9 +96,22 @@ impl Gen<'_> {
         }
     }
 
+    /// A control-flow step answered by the server: `op` is items, start or next for loops, none for decisions.
+    fn control_call(&self, n: &Node, op: Option<&str>) -> Value {
+        let mut params = json!({"task": n.id});
+        if let Some(op) = op { params["op"] = json!(op); }
+        json!({"to": {"uri": format!("aintegra:{}", n.type_id), "parameters": params}})
+    }
+
     fn agent_call(&self, n: &Node) -> Value {
         json!({"to": {"id": n.id, "uri": format!("aintegra:{}", n.type_id), "parameters": {"task": n.id}}})
     }
+}
+
+/// Exchange property holding a control-flow answer for one task, e.g. `aintegraDecision_check_stock`.
+fn prop(kind: &str, id: &str) -> String {
+    let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    format!("aintegra{}{}_{safe}", kind[..1].to_uppercase(), &kind[1..])
 }
 
 fn node_cfg(n: &Node) -> Value {
@@ -151,7 +185,9 @@ mod tests {
         assert_eq!(route["from"]["parameters"]["httpMethodRestrict"], "POST");
         let steps = route["from"]["steps"].as_array().unwrap();
         assert_eq!(steps[0]["to"]["uri"], "aintegra:data.format");
-        let choice = &steps[1]["choice"];
+        assert_eq!(steps[1]["to"]["uri"], "aintegra:flow.decision");
+        let choice = &steps[2]["choice"];
+        assert_eq!(choice["when"][0]["simple"], "${exchangeProperty.aintegraDecision_d} == 'true'");
         assert_eq!(choice["when"][0]["steps"][1]["to"]["uri"], "https:erp.example.com/orders");
         assert_eq!(choice["otherwise"]["steps"][0]["to"]["uri"], "aintegra:api.catalog");
         let m: Value = serde_json::from_str(&b.files[1].1).unwrap();
@@ -172,9 +208,30 @@ mod tests {
         let d: Value = serde_yaml::from_str(&export_bundle(&w, 1, "dev").files[0].1).unwrap();
         let steps = d[0]["route"]["from"]["steps"].as_array().unwrap();
         assert_eq!(d[0]["route"]["from"]["uri"], "direct:c-v1");
-        assert!(steps[0]["split"]["steps"][0]["to"]["uri"].as_str().unwrap().ends_with("data.map"));
-        assert_eq!(steps[1]["doTry"]["doCatch"][0]["steps"].as_array().unwrap().len(), 1);
-        assert_eq!(steps[1]["doTry"]["doFinally"]["steps"].as_array().unwrap().len(), 1);
-        assert_eq!(steps[2]["multicast"]["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(steps[0]["to"]["parameters"], json!({"task": "l", "op": "items"}));
+        assert!(steps[1]["split"]["steps"][2]["to"]["uri"].as_str().unwrap().ends_with("data.map"));
+        assert_eq!(steps[1]["split"]["aggregationStrategy"], "aintegraAgg_collect");
+        assert_eq!(steps[2]["doTry"]["doCatch"][0]["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(steps[2]["doTry"]["doFinally"]["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(steps[3]["multicast"]["steps"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn while_loops_and_split_aggregation() {
+        let w = wf(json!({"name":"w","nodes":[
+            {"id":"t","type":"trigger.manual"},
+            {"id":"l","type":"flow.loop","config":{"while":"body.n < 3"},"children":["x"]},{"id":"x","type":"script.js"},
+            {"id":"s","type":"flow.split","config":{"aggregate":"merge","continue_on_error":true},"children":["y"]},{"id":"y","type":"data.map"}],
+            "edges":[["t","l"],["l","s"]]}));
+        let d: Value = serde_yaml::from_str(&export_bundle(&w, 1, "dev").files[0].1).unwrap();
+        let steps = d[0]["route"]["from"]["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["to"]["parameters"]["op"], "start");
+        let lp = &steps[1]["loop"];
+        assert_eq!(lp["doWhile"], true);
+        assert_eq!(lp["expression"]["simple"], "${exchangeProperty.aintegraLoop_l} == 'true'");
+        assert_eq!(lp["steps"][1]["to"]["parameters"]["op"], "next");
+        assert_eq!(steps[3]["split"]["aggregationStrategy"], "aintegraAgg_merge_cont");
+        assert_eq!(steps[3]["split"]["parallelProcessing"], true);
+        assert_eq!(steps[3]["split"]["stopOnException"], false);
     }
 }

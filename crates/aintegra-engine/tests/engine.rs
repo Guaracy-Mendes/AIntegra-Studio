@@ -434,3 +434,36 @@ async fn subflow_calls_another_workflow() {
     assert_eq!(err.code, "SUBFLOW_FAILED");
     assert!(format!("{err:?}").contains("SUBFLOW"), "{err:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_execution_continues_from_its_checkpoint() {
+    let (e, counter) = engine();
+    let w = wf(json!({"id":"cp","nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"a","type":"test.flaky"},
+        {"id":"p","type":"data.setprop","config":{"name":"seen","value":"${body.attempts}"}},
+        {"id":"b","type":"data.script","config":{"script":"if (!vars.ok) throw new Error('not yet'); return { a: body.attempts, seen: props.seen }"}}],
+        "edges":[["t","a"],["a","p"],["p","b"]]}));
+    let first = e.run(RunRequest::new(w.clone(), json!({}))).await;
+    assert_eq!(first.status, ExecStatus::Failed);
+    let cp = e.store.checkpoint(&first.execution_id).expect("a failed execution keeps its checkpoint");
+    assert_eq!(cp["next"], "b");
+    // continue from the failed task: `a` is not run again, its output and the property it led to are restored
+    let mut again = RunRequest::new(w.clone(), Value::Null);
+    again.vars = json!({"ok": true});
+    again.resume_from = Some(cp.clone());
+    let second = e.run(again).await;
+    assert_eq!(second.status, ExecStatus::Succeeded, "{:?}", second.error);
+    assert_eq!(second.output, json!({"a": 1, "seen": 1}));
+    assert_eq!(counter.load(Ordering::SeqCst), 1, "the completed task did not run twice");
+    let ran: Vec<String> = e.store.tasks(&second.execution_id).into_iter().map(|t| t.node_id).collect();
+    assert_eq!(ran, vec!["b"]);
+    assert!(e.store.checkpoint(&second.execution_id).is_none(), "success drops the checkpoint");
+    // crash recovery continues under the same execution id
+    let mut r = RunRequest::new(w, Value::Null);
+    r.vars = json!({"ok": true});
+    r.resume_from = Some(cp);
+    let o = e.resume(&first.execution_id, r).handle.await.unwrap();
+    assert_eq!((o.execution_id.as_str(), o.status), (first.execution_id.as_str(), ExecStatus::Succeeded));
+    assert_eq!(e.store.get_exec(&first.execution_id).unwrap().status, ExecStatus::Succeeded);
+}

@@ -23,6 +23,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../../../db/migrations/0001_init.sql")),
     ("0002_catalog", include_str!("../../../db/migrations/0002_catalog.sql")),
     ("0003_rls", include_str!("../../../db/migrations/0003_rls.sql")),
+    ("0004_connections_checkpoints", include_str!("../../../db/migrations/0004_connections_checkpoints.sql")),
 ];
 
 pub struct Crypto(Aes256Gcm);
@@ -51,12 +52,12 @@ impl Crypto {
     pub fn seal(&self, plain: &Value) -> Vec<u8> {
         let nonce: [u8; 12] = rand::random();
         let mut out = nonce.to_vec();
-        out.extend(self.0.encrypt(Nonce::from_slice(&nonce), serde_json::to_vec(plain).unwrap().as_slice()).expect("encrypt"));
+        out.extend(self.0.encrypt(&Nonce::from(nonce), serde_json::to_vec(plain).unwrap().as_slice()).expect("encrypt"));
         out
     }
     pub fn open(&self, blob: &[u8]) -> Option<Value> {
         if blob.len() < 13 { return None; }
-        serde_json::from_slice(&self.0.decrypt(Nonce::from_slice(&blob[..12]), &blob[12..]).ok()?).ok()
+        serde_json::from_slice(&self.0.decrypt(&Nonce::try_from(&blob[..12]).ok()?, &blob[12..]).ok()?).ok()
     }
 }
 
@@ -64,6 +65,7 @@ enum Op {
     Exec(Execution), Task(TaskRun), Event(ExecEvent),
     Workflow(WorkflowRec), WorkflowDel(String), Var(Variable), VarDel(String),
     Deps(Vec<Deployment>), Audit(Audit), Cat(String, CatVersion), Purge(Vec<String>),
+    Conn(Connection), ConnDel(String), Checkpoint(String, Option<Value>),
 }
 
 pub struct Pg { pool: PgPool, tx: mpsc::UnboundedSender<Op>, crypto: Arc<Crypto>, tenant: String }
@@ -100,18 +102,33 @@ impl Pg {
         }
     }
 
-    /// Attach to a fresh `AppState`: restore stored data, then start persisting changes.
+    /// Attach to a fresh `AppState`: restore stored data, start persisting changes, then continue the executions
+    /// that were running when the server stopped (crash recovery, BE-5).
     pub async fn attach(self: &Arc<Self>, st: &AppState) -> anyhow::Result<()> {
-        self.load(st).await?;
+        let resume = self.load(st).await?;
         st.db.inner.write().unwrap().meta = Some(self.clone());
         st.engine.store.set_persist(self.clone());
         st.engine.hub.set_persist(self.clone());
+        crate::resume_interrupted(st, resume);
         Ok(())
     }
 
-    async fn load(&self, st: &AppState) -> anyhow::Result<()> {
+    /// Returns the executions to continue.
+    async fn load(&self, st: &AppState) -> anyhow::Result<Vec<String>> {
         let p = &self.pool;
-        sqlx::query("UPDATE execution SET status='failed', ended_at=now(), error=jsonb_build_object('code','INTERRUPTED','message','server restarted while the execution was running','details',null,'retryable',false,'cause','[]'::jsonb) WHERE status='running' AND tenant_id=$1").bind(&self.tenant).execute(p).await?;
+        // Executions that were running continue from their checkpoint, unless AINTEGRA_RESUME=off. A sub-workflow call whose
+        // caller continues is not: the caller repeats the call. Everything else that was running is marked failed.
+        let resume_on = std::env::var("AINTEGRA_RESUME").map(|v| !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no")).unwrap_or(true);
+        let running = sqlx::query("SELECT e.id, e.trigger, (c.execution_id IS NOT NULL) AS has_cp FROM execution e LEFT JOIN checkpoint c ON c.execution_id = e.id WHERE e.status='running' AND e.tenant_id=$1")
+            .bind(&self.tenant).fetch_all(p).await?;
+        let candidates: std::collections::HashSet<String> = running.iter().filter(|r| resume_on && r.get::<bool, _>("has_cp")).map(|r| r.get("id")).collect();
+        let resume: Vec<String> = running.iter().filter(|r| {
+            let id: String = r.get("id");
+            let trigger: String = r.get("trigger");
+            candidates.contains(&id) && !trigger.strip_prefix("subflow:").map(|parent| candidates.contains(parent)).unwrap_or(false)
+        }).map(|r| r.get("id")).collect();
+        sqlx::query("UPDATE execution SET status='failed', ended_at=now(), error=jsonb_build_object('code','INTERRUPTED','message','server restarted while the execution was running','details',null,'retryable',false,'cause','[]'::jsonb) WHERE status='running' AND tenant_id=$1 AND NOT (id = ANY($2))")
+            .bind(&self.tenant).bind(&resume).execute(p).await?;
         sqlx::query("UPDATE task_run SET status='failed' WHERE status='running' AND execution_id IN (SELECT id FROM execution WHERE tenant_id=$1)").bind(&self.tenant).execute(p).await?;
         // workflows + versions
         let (wfs, vers) = {
@@ -123,6 +140,7 @@ impl Pg {
         let vars = sqlx::query("SELECT id,name,scope,secure,description,value,value_enc,updated_at FROM variable WHERE tenant_id=$1 ORDER BY name").bind(&self.tenant).fetch_all(p).await?;
         let aud = sqlx::query("SELECT ts,actor,action,target FROM audit_log WHERE action <> 'flush' AND tenant_id=$1 ORDER BY id DESC LIMIT 500").bind(&self.tenant).fetch_all(p).await?;
         let cats = sqlx::query("SELECT id,version,uploaded_at,hash,catalog FROM catalog_version WHERE tenant_id=$1 ORDER BY id,version").bind(&self.tenant).fetch_all(p).await?;
+        let conns = sqlx::query("SELECT id,name,kind,description,config,secrets_enc,updated_at FROM connection WHERE tenant_id=$1 ORDER BY name").bind(&self.tenant).fetch_all(p).await?;
         let mut g = st.db.inner.write().unwrap();
         for r in wfs {
             let id: String = r.get("id");
@@ -139,6 +157,15 @@ impl Pg {
             let value = if secure { enc.and_then(|b| self.crypto.open(&b)).unwrap_or_else(|| { tracing::error!("cannot decrypt a secure variable (wrong master key?)"); Value::Null }) } else { r.get::<Option<Value>, _>("value").unwrap_or(Value::Null) };
             Variable { id: r.get("id"), name: r.get("name"), scope: r.get("scope"), secure, description: r.get("description"), value, updated_at: r.get("updated_at") }
         }).collect();
+        g.connections = conns.iter().map(|r| {
+            let enc: Option<Vec<u8>> = r.get("secrets_enc");
+            let secrets = match enc {
+                None => serde_json::Map::new(),
+                Some(b) => self.crypto.open(&b).and_then(|v| v.as_object().cloned()).unwrap_or_else(|| { tracing::error!("cannot decrypt the secrets of a connection (wrong master key?)"); serde_json::Map::new() }),
+            };
+            Connection { id: r.get("id"), name: r.get("name"), kind: r.get("kind"), description: r.get("description"),
+                         config: r.get::<Value, _>("config").as_object().cloned().unwrap_or_default(), secrets, updated_at: Some(r.get("updated_at")) }
+        }).collect();
         g.audit = aud.iter().rev().map(|r| Audit { ts: r.get("ts"), actor: r.get("actor"), action: r.get("action"), target: r.get("target") }).collect();
         for r in cats {
             let id: String = r.get("id");
@@ -148,8 +175,13 @@ impl Pg {
         drop(g);
 
         // recent executions with their tasks and events
-        let ex = sqlx::query("SELECT id,workflow_id,version,env,trigger,status,mode,correlation_id,uses_mocks,started_at,ended_at,duration_ms,input,output,error FROM execution WHERE tenant_id=$1 ORDER BY started_at DESC LIMIT 1000").bind(&self.tenant).fetch_all(p).await?;
+        let ex = sqlx::query("SELECT id,workflow_id,version,env,trigger,status,mode,correlation_id,uses_mocks,started_at,ended_at,duration_ms,input,output,error FROM execution
+            WHERE tenant_id=$1 AND (id = ANY($2) OR id IN (SELECT id FROM execution WHERE tenant_id=$1 ORDER BY started_at DESC LIMIT 1000)) ORDER BY started_at DESC").bind(&self.tenant).bind(&resume).fetch_all(p).await?;
         let ids: Vec<String> = ex.iter().map(|r| r.get("id")).collect();
+        for r in sqlx::query("SELECT execution_id, data_enc FROM checkpoint WHERE execution_id = ANY($1)").bind(&ids).fetch_all(p).await? {
+            let blob: Vec<u8> = r.get("data_enc");
+            match self.crypto.open(&blob) { Some(cp) => st.engine.store.restore_checkpoint(&r.get::<String, _>("execution_id"), cp), None => tracing::error!("cannot decrypt an execution checkpoint (wrong master key?)") }
+        }
         let tasks = sqlx::query("SELECT id,execution_id,parent_id,node_id,label,agent_type,iteration,status,attempt,is_mock,started_at,ended_at,duration_ms,offset_ms,input,output,error FROM task_run WHERE execution_id = ANY($1) ORDER BY started_at, id")
             .bind(&ids).fetch_all(p).await?;
         let evs = sqlx::query("SELECT execution_id,seq,ts,task_run_id,task_id,level,kind,data FROM task_event WHERE execution_id = ANY($1) ORDER BY execution_id, seq").bind(&ids).fetch_all(p).await?;
@@ -177,7 +209,7 @@ impl Pg {
             st.engine.store.restore(e, ts);
             st.engine.hub.restore(&id, es);
         }
-        Ok(())
+        Ok(resume)
     }
 }
 
@@ -198,6 +230,11 @@ async fn writer(pool: PgPool, mut rx: mpsc::UnboundedReceiver<Op>, crypto: Arc<C
     while let Some(first) = rx.recv().await {
         let mut batch = vec![first];
         while batch.len() < 500 { match rx.try_recv() { Ok(o) => batch.push(o), Err(_) => break } }
+        // only the newest checkpoint of an execution matters
+        let mut seen = std::collections::HashSet::new();
+        let keep: Vec<bool> = batch.iter().rev().map(|o| match o { Op::Checkpoint(id, _) => seen.insert(id.clone()), _ => true }).collect();
+        let mut keep = keep.into_iter().rev();
+        batch.retain(|_| keep.next().unwrap_or(true));
         let ok = async {
             let mut tx = pool.begin().await?;
             for op in &batch { apply(&mut *tx, op, &crypto, &tenant).await?; }
@@ -244,6 +281,15 @@ async fn apply(c: &mut sqlx::PgConnection, op: &Op, crypto: &Crypto, tenant: &st
             sqlx::query("DELETE FROM task_event WHERE execution_id = ANY($1)").bind(ids).execute(&mut *c).await?;
             sqlx::query("DELETE FROM execution WHERE id = ANY($1)").bind(ids).execute(&mut *c).await?;
         }
+        Op::Conn(k) => {
+            let enc = (!k.secrets.is_empty()).then(|| crypto.seal(&Value::Object(k.secrets.clone())));
+            sqlx::query("INSERT INTO connection(id,tenant_id,name,kind,description,config,secrets_enc,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+                ON CONFLICT(id) DO UPDATE SET name=$3,kind=$4,description=$5,config=$6,secrets_enc=$7,updated_at=$8")
+                .bind(&k.id).bind(tenant).bind(&k.name).bind(&k.kind).bind(&k.description).bind(Value::Object(k.config.clone())).bind(enc).bind(k.updated_at.unwrap_or_else(Utc::now)).execute(c).await?; }
+        Op::ConnDel(id) => { sqlx::query("DELETE FROM connection WHERE id=$1").bind(id).execute(c).await?; }
+        Op::Checkpoint(id, Some(data)) => { sqlx::query("INSERT INTO checkpoint(execution_id,data_enc,updated_at) VALUES($1,$2,now()) ON CONFLICT(execution_id) DO UPDATE SET data_enc=$2, updated_at=now()")
+            .bind(id).bind(crypto.seal(data)).execute(c).await?; }
+        Op::Checkpoint(id, None) => { sqlx::query("DELETE FROM checkpoint WHERE execution_id=$1").bind(id).execute(c).await?; }
         Op::Cat(id, v) => { sqlx::query("INSERT INTO catalog_version(id,version,uploaded_at,hash,catalog,tenant_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
             .bind(id).bind(v.version as i32).bind(v.uploaded_at).bind(&v.hash).bind(json!(v.catalog)).bind(tenant).execute(c).await?; }
     }
@@ -255,6 +301,7 @@ impl Persist for Pg {
     fn task(&self, t: &TaskRun) { let _ = self.tx.send(Op::Task(t.clone())); }
     fn event(&self, e: &ExecEvent) { let _ = self.tx.send(Op::Event(e.clone())); }
     fn purge(&self, ids: &[String]) { let _ = self.tx.send(Op::Purge(ids.to_vec())); }
+    fn checkpoint(&self, id: &str, data: Option<&Value>) { let _ = self.tx.send(Op::Checkpoint(id.to_string(), data.cloned())); }
 }
 impl MetaStore for Pg {
     fn workflow(&self, w: &WorkflowRec) { let _ = self.tx.send(Op::Workflow(w.clone())); }
@@ -264,6 +311,8 @@ impl MetaStore for Pg {
     fn deployments(&self, d: &[Deployment]) { let _ = self.tx.send(Op::Deps(d.to_vec())); }
     fn audit(&self, a: &Audit) { let _ = self.tx.send(Op::Audit(a.clone())); }
     fn catalog(&self, id: &str, v: &CatVersion) { let _ = self.tx.send(Op::Cat(id.into(), v.clone())); }
+    fn connection(&self, c: &Connection) { let _ = self.tx.send(Op::Conn(c.clone())); }
+    fn connection_deleted(&self, id: &str) { let _ = self.tx.send(Op::ConnDel(id.into())); }
 }
 
 #[allow(dead_code)]

@@ -13,6 +13,7 @@ public class Runtime {
         File manifest = new File(dir, "manifest.json");
         if (manifest.exists()) Manifest.load(manifest);
         Main main = new Main();
+        LoopAggregation.bindAll(main::bind);
         main.configure().withRoutesIncludePattern("file:" + dir.getAbsolutePath() + "/*.yaml");
         main.addInitialProperty("camel.server.enabled", "true");
         main.addInitialProperty("camel.server.port", System.getenv().getOrDefault("PORT", "8081"));

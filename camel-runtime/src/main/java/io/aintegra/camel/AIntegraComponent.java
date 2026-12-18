@@ -10,6 +10,7 @@ public class AIntegraComponent extends DefaultComponent {
     protected Endpoint createEndpoint(String uri, String remaining, Map<String, Object> parameters) throws Exception {
         AIntegraEndpoint e = new AIntegraEndpoint(uri, this, remaining);
         e.setTask((String) parameters.remove("task"));
+        e.setOp((String) parameters.remove("op"));
         return e;
     }
 }

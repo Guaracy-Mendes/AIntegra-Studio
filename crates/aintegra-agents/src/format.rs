@@ -166,7 +166,7 @@ pub fn xml_to_json(xml: &str, hints: &[String], strip_ns: bool) -> Result<Value,
                 for a in e.attributes().flatten() {
                     let k = a.key.as_ref().to_string();
                     if strip_ns && (k == "xmlns" || k.starts_with("xmlns:")) { continue; }
-                    let v = a.unescape_value().map_err(|e| e.to_string())?.to_string();
+                    let v = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|e| e.to_string())?.to_string();
                     obj.insert(format!("@{}", local(&k, strip_ns)), Value::String(v));
                 }
                 let node = Node { name: name.clone(), obj, text: String::new(), has_children: false };

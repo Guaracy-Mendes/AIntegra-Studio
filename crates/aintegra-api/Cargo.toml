@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 async-stream = "0.3.6"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 chrono = "0.4.46"
 futures = "0.3.34"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -43,4 +43,5 @@ prost = "0.14.6"
 
 [dev-dependencies]
 http-body-util = "0.1.5"
+tokio-tungstenite = "0.29"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "json", "chrono"] }

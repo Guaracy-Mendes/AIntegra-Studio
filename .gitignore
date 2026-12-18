@@ -40,3 +40,9 @@ target/
 node_modules/
 web/dist/
 .aintegra-master.key
+# local deployment secrets (docs/RUNBOOK.md)
+aintegra-master.key
+aintegra-api.token
+aintegra.env
+backups/
+bundles/

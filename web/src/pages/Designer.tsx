@@ -1,8 +1,13 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, addEdge, useNodesState, useEdgesState, useReactFlow,
   type Connection, type Edge, type Node, type NodeProps } from '@xyflow/react'
-import { api, type AgentDesc, type Json } from '../api'
+import { api, ApiError, type AgentDesc, type Connection as Conn, type Json } from '../api'
+import { RefText } from '../expr/RefText'
+import { buildSuggestions, setSuggestions } from '../expr/refs'
+import { MapperWindow } from './Mapper'
+import { kindsFor, template } from './Connections'
 import { go } from '../App'
+import { WinHead, useDrag } from './win'
 
 const CodeEditor = lazy(() => import('../editor/CodeEditor'))
 const CODE_FIELDS: Record<string, string> = { script: 'javascript', condition: 'javascript', query: 'sql', expression: 'plaintext', goal: 'plaintext', system: 'plaintext' }
@@ -86,16 +91,52 @@ function DesignerInner({ id }: { id: string }) {
   const rf = useReactFlow()
   const cats = useMemo(() => Object.fromEntries(agents.map(a => [a.type_id, a.category])), [agents])
   const counter = useRef(1)
+  const etag = useRef<string | undefined>(undefined) // version of the saved draft this editor started from
+  const [variables, setVariables] = useState<Json[]>([])
+  const [samples, setSamples] = useState<Record<string, Json>>({})
+  const [conns, setConns] = useState<Conn[]>([])
+  const [mapperOpen, setMapperOpen] = useState(false)
+  const loadRefs = () => {
+    api.get('/v1/variables').then(r => setVariables(r.items)).catch(() => {})
+    api.get(`/v1/workflows/${id}/samples`).then(r => setSamples(r.nodes ?? {})).catch(() => {})
+    api.get('/v1/connections').then(r => setConns(r.items)).catch(() => {})
+  }
 
   useEffect(() => {
     Promise.all([api.get('/v1/agents'), api.get('/v1/workflows/' + id)]).then(([a, w]) => {
       setAgents(a.items)
       const c = Object.fromEntries(a.items.map((x: AgentDesc) => [x.type_id, x.category]))
       load(w.draft, c)
+      etag.current = w.etag
       hist.current = { stack: [JSON.stringify(w.draft)], i: 0, applying: false }
       counter.current = w.draft.nodes.length + 1
     }).catch(e => setMsg({ ok: false, text: e.message }))
+    loadRefs()
   }, [id])
+
+  // `${` suggestions for every expression field and code editor of this workflow
+  const propNames = useMemo(() => {
+    const p = new Set<string>(Object.keys(base.properties ?? {}))
+    for (const n of nodes) {
+      for (const k of Object.keys(n.data.doc.mapToProperties ?? {})) p.add(k)
+      if (n.data.doc.type === 'data.setprop' && typeof n.data.doc.config?.name === 'string') p.add(n.data.doc.config.name)
+    }
+    return [...p]
+  }, [base.properties, nodes])
+  useEffect(() => {
+    const firstInput = Object.values(samples).find(x => x?.input !== undefined)?.input
+    const trigger = nodes.find(n => n.data.doc.type.startsWith('trigger.'))
+    setSuggestions(buildSuggestions({ variables, workflowId: id, tasks: nodes.map(n => n.id), props: propNames,
+      body: (trigger && samples[trigger.id]?.output) ?? firstInput, taskOutputs: Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, v?.output])) }))
+  }, [variables, samples, propNames, nodes.length, id])
+  const createVariable = async (ref: string) => {
+    const [kind, name] = ref.split('.')
+    const value = prompt(kind === 'secret' ? `Value of the new secret ${name}:` : `Value of the new ${kind === 'var' ? 'workflow' : 'global'} variable ${name}:`, '')
+    if (value === null) throw new Error('cancelled')
+    let v: Json = value; if (kind !== 'secret') { try { v = JSON.parse(value) } catch { /* text */ } }
+    await api.post('/v1/variables', { id: '', name, scope: kind === 'var' ? id : 'global', secure: kind === 'secret', value: v })
+    api.get('/v1/variables').then(r => setVariables(r.items))
+  }
 
   const mark = () => setDirty(true)
   const load = (draft: Doc, c: Record<string, string> = cats) => {
@@ -172,13 +213,13 @@ function DesignerInner({ id }: { id: string }) {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
       const typing = t.closest('input, textarea, select, .monaco-editor') != null
-      if (e.key === 'Escape' && !t.closest('.monaco-editor')) { setWinOpen(false); setVersionsOpen(false); setCodeOpen(false); setRunOpen(false); return }
-      if (typing) return
+      if (e.key === 'Escape' && !t.closest('.monaco-editor')) { if (mapperOpen) { setMapperOpen(false); return } setWinOpen(false); setVersionsOpen(false); setCodeOpen(false); setRunOpen(false); return }
       const mod = e.ctrlKey || e.metaKey
+      if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return } // also while typing in a field
+      if (typing) return
       if ((e.key === 'Delete' || e.key === 'Backspace') && selected) { e.preventDefault(); del() }
       else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); travel(e.shiftKey ? 1 : -1) }
       else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); travel(1) }
-      else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save() }
       else if (mod && e.key.toLowerCase() === 'c' && selected) { const n = nodes.find(x => x.id === selected); if (n) clip.current = { ...n.data.doc, x: n.position.x, y: n.position.y } }
       else if (mod && e.key.toLowerCase() === 'v' && clip.current) {
         const c = clip.current, nid = `${c.type.split('.').pop()}_${counter.current++}`
@@ -189,7 +230,19 @@ function DesignerInner({ id }: { id: string }) {
     }
     addEventListener('keydown', onKey); return () => removeEventListener('keydown', onKey)
   })
-  const save = async () => { try { await api.put('/v1/workflows/' + id, doc()); setDirty(false); setMsg({ ok: true, text: 'Saved' }); return true } catch (e: any) { setMsg({ ok: false, text: e.message }); return false } }
+  // Saves with If-Match, so a draft changed meanwhile (another tab or user) is not overwritten without asking.
+  const save = async (force = false): Promise<boolean> => {
+    try {
+      const r = await api.put('/v1/workflows/' + id, doc(), etag.current && !force ? { 'if-match': etag.current } : undefined)
+      etag.current = r.etag; setDirty(false); setMsg({ ok: true, text: 'Saved' }); return true
+    } catch (e: any) {
+      if (e instanceof ApiError && e.status === 412) {
+        if (confirm('Someone else saved this workflow after you opened it.\n\nOK: overwrite their changes with yours.\nCancel: keep their version (your unsaved changes are discarded).')) return save(true)
+        const w = await api.get('/v1/workflows/' + id); load(w.draft); etag.current = w.etag; setDirty(false); setMsg({ ok: true, text: 'Reloaded the saved version' }); return false
+      }
+      setMsg({ ok: false, text: e.message }); return false
+    }
+  }
   const validate = async () => { if (!(await save())) return; const r = await api.post(`/v1/workflows/${id}/validate`); setIssues(r.issues); setIssuesOpen(true); setMsg({ ok: r.valid, text: r.valid ? 'Valid' : `${r.issues.filter((i: Json) => i.level === 'error').length} error(s)` }) }
   const publish = async () => { if (!(await save())) return; try { const r = await api.post(`/v1/workflows/${id}/publish`, {}); setMsg({ ok: true, text: r.unchanged ? `No changes since v${r.version}` : `Published v${r.version}` }) } catch (e: any) { setMsg({ ok: false, text: e.message }) } }
 
@@ -225,7 +278,7 @@ function DesignerInner({ id }: { id: string }) {
           <button onClick={() => travel(-1)} title="Undo (Ctrl+Z)">↶</button><button onClick={() => travel(1)} title="Redo (Ctrl+Y)">↷</button>
           <button onClick={() => setCodeOpen(true)} title="Edit the design as JSON">JSON</button>
           <button onClick={() => setVersionsOpen(true)}>Versions</button>
-          <button onClick={save} title="Ctrl+S">Save</button><button onClick={validate}>Validate</button><button onClick={publish}>Publish</button>
+          <button onClick={() => save()} title="Ctrl+S">Save</button><button onClick={validate}>Validate</button><button onClick={publish}>Publish</button>
           <button className="primary" onClick={() => setRunOpen(true)}>Run</button>
           <button onClick={() => go('workflows')}>Close</button>
         </div>
@@ -244,7 +297,10 @@ function DesignerInner({ id }: { id: string }) {
         </div>
       </div>
       {sel && winOpen && <ConfigWindow key={sel.id} node={sel} agent={agents.find(a => a.type_id === sel.data.doc.type)} containers={containers}
-        onChange={fn => updateNode(sel.id, fn)} onParent={(p, l) => setParent(sel.id, p, l)} onDelete={del} onClose={() => setWinOpen(false)} />}
+        conns={conns} onCreateVariable={createVariable} onMapper={() => { loadRefs(); setMapperOpen(true) }}
+        onChange={fn => updateNode(sel.id, fn)} onParent={(p, l) => setParent(sel.id, p, l)} onDelete={del} onClose={() => { setWinOpen(false); setMapperOpen(false) }} />}
+      {sel && winOpen && mapperOpen && <MapperWindow key={'m' + sel.id} workflowId={id} node={sel.data.doc} agent={agents.find(a => a.type_id === sel.data.doc.type)}
+        tasks={nodes.map(n => ({ id: n.id, label: n.data.doc.label || n.id }))} onChange={fn => updateNode(sel.id, fn)} onClose={() => setMapperOpen(false)} />}
       {versionsOpen && <VersionsWindow id={id} dirty={dirty} onRestore={d => { load(d); setDirty(false); setMsg({ ok: true, text: 'Draft restored' }) }} onClose={() => setVersionsOpen(false)} />}
       {codeOpen && <CodeWindow doc={doc()} onApply={d => { load(d); mark() }} onClose={() => setCodeOpen(false)} />}
       {runOpen && <RunWindow id={id} dirty={dirty} save={save} onClose={() => setRunOpen(false)} />}
@@ -252,25 +308,7 @@ function DesignerInner({ id }: { id: string }) {
   )
 }
 
-function WinHead({ title, sub, max, onMax, start, onClose }: { title: string; sub?: string; max: boolean; onMax: () => void; start: (e: React.MouseEvent) => void; onClose: () => void }) {
-  return <div className="wh" onMouseDown={start} onDoubleClick={onMax}><b>{title}</b>{sub && <span className="muted">{sub}</span>}<span className="grow" />
-    <button className="x" title={max ? 'Restore' : 'Maximize'} onMouseDown={e => e.stopPropagation()} onClick={onMax}>{max ? '❐' : '□'}</button>
-    <button className="x" title="Close (Esc)" onMouseDown={e => e.stopPropagation()} onClick={onClose}>×</button></div>
-}
-
-function useDrag(init: { x: number; y: number }) {
-  const [max, setMax] = useState(false)
-  const [pos, setPos] = useState(init)
-  const start = (e: React.MouseEvent) => {
-    const ox = e.clientX - pos.x, oy = e.clientY - pos.y
-    const mv = (m: MouseEvent) => setPos({ x: Math.max(0, m.clientX - ox), y: Math.max(0, m.clientY - oy) })
-    const up = () => { removeEventListener('mousemove', mv); removeEventListener('mouseup', up) }
-    if (!max) { addEventListener('mousemove', mv); addEventListener('mouseup', up) }
-  }
-  return { pos, start, max, toggle: () => setMax(m => !m), cls: max ? ' max' : '' }
-}
-
-function JsonField({ label, value, onValid, rows = 6, hint }: { label: string; value: Json; onValid: (v: Json) => void; rows?: number; hint?: string }) {
+function JsonField({ label, value, onValid, rows = 6, hint, onCreateVariable }: { label: string; value: Json; onValid: (v: Json) => void; rows?: number; hint?: string; onCreateVariable?: (ref: string) => Promise<void> }) {
   const [text, setText] = useState(JSON.stringify(value ?? {}, null, 2))
   const [err, setErr] = useState('')
   // pick up edits made elsewhere (e.g. the code editor window) without disturbing the user's own typing
@@ -280,22 +318,26 @@ function JsonField({ label, value, onValid, rows = 6, hint }: { label: string; v
   }, [value])
   return (
     <label className="fld">{label}{hint && <span className="muted"> {hint}</span>}
-      <textarea rows={rows} spellCheck={false} value={text} className={err ? 'bad' : ''} onChange={e => {
-        setText(e.target.value)
-        try { onValid(JSON.parse(e.target.value)); setErr('') } catch (x: any) { setErr(x.message) }
+      <RefText multiline rows={rows} value={text} className={err ? 'bad' : ''} onCreateVariable={onCreateVariable} onChange={v => {
+        setText(v)
+        try { onValid(JSON.parse(v)); setErr('') } catch (x: any) { setErr(x.message) }
       }} />
       {err && <span className="error">{err}</span>}
     </label>
   )
 }
 
-function ConfigWindow({ node, agent, containers, onChange, onParent, onDelete, onClose }:
-  { node: Node<NData>; agent?: AgentDesc; containers: Node<NData>[]; onChange: (fn: (d: Doc) => Doc) => void; onParent: (p: string, lane?: string) => void; onDelete: () => void; onClose: () => void }) {
+function ConfigWindow({ node, agent, containers, conns, onCreateVariable, onMapper, onChange, onParent, onDelete, onClose }:
+  { node: Node<NData>; agent?: AgentDesc; containers: Node<NData>[]; conns: Conn[]; onCreateVariable: (ref: string) => Promise<void>; onMapper: () => void
+    onChange: (fn: (d: Doc) => Doc) => void; onParent: (p: string, lane?: string) => void; onDelete: () => void; onClose: () => void }) {
   const { pos, start, max, toggle, cls } = useDrag({ x: Math.max(260, innerWidth - 460), y: 90 })
   const d = node.data.doc
   const props = agent?.config_schema?.properties ? Object.keys(agent.config_schema.properties).join(', ') : ''
   const parent = containers.find(c => c.id === d._parent)
   const [editing, setEditing] = useState<string | null>(null)
+  const kinds = kindsFor(d.type)
+  const usesConn = kinds.length > 0 || typeof d.config?.connection === 'string'
+  const fitting = conns.filter(c => kinds.length === 0 || kinds.includes(c.kind) || c.kind === 'generic')
   const codeKeys = Object.keys(CODE_FIELDS).filter(k => typeof d.config?.[k] === 'string' || (agent?.config_schema?.properties && k in agent.config_schema.properties))
   return (
     <>
@@ -303,9 +345,15 @@ function ConfigWindow({ node, agent, containers, onChange, onParent, onDelete, o
       <WinHead title={d.label || d.id} sub={d.type} max={max} onMax={toggle} start={start} onClose={onClose} />
       <div className="wb">
         <label className="fld">Label<input value={d.label ?? ''} onChange={e => onChange(x => ({ ...x, label: e.target.value }))} /></label>
-        <JsonField label="Configuration" hint={props ? `(${props}) — use \${prop.x}, \${secret.x}, \${body.x}` : ''} value={d.config} rows={9} onValid={v => onChange(x => ({ ...x, config: v }))} />
-        {codeKeys.length > 0 && <div className="row">{codeKeys.map(k => <button key={k} onClick={() => setEditing(k)}>Edit {k}…</button>)}</div>}
-        <JsonField label="Map output to properties" hint='{"name": "$.body.field"}' value={d.mapToProperties ?? {}} rows={3} onValid={v => onChange(x => { const { mapToProperties, ...r } = x; return Object.keys(v).length ? { ...r, mapToProperties: v } : r })} />
+        {usesConn && <label className="fld">Connection<select value={d.config?.connection ?? ''} onChange={e => onChange(x => { const { connection, ...c } = x.config ?? {}; return { ...x, config: e.target.value ? { ...c, connection: e.target.value } : c } })}>
+          <option value="">— none: settings below —</option>
+          {fitting.map(c => <option key={c.id} value={c.name}>{c.name} ({template(c.kind).label})</option>)}
+          {d.config?.connection && !conns.some(c => c.name === d.config.connection) && <option value={d.config.connection}>{d.config.connection} (missing)</option>}
+        </select>{fitting.length === 0 && <span className="muted"> No connection of a matching kind yet: <a href="#/connections">add one</a>.</span>}</label>}
+        <JsonField label="Configuration" hint={props ? `(${props}) — type \${ for properties, variables and fields` : ''} value={d.config} rows={9} onCreateVariable={onCreateVariable} onValid={v => onChange(x => ({ ...x, config: v }))} />
+        <div className="row">{codeKeys.map(k => <button key={k} onClick={() => setEditing(k)}>Edit {k}…</button>)}
+          {!d.type.startsWith('trigger.') && !CONTAINERS.includes(d.type) && <button onClick={onMapper} title="Link input fields to settings, and output fields to properties">Map data…</button>}</div>
+        <JsonField label="Map output to properties" hint='{"name": "$.body.field"}' value={d.mapToProperties ?? {}} rows={3} onCreateVariable={onCreateVariable} onValid={v => onChange(x => { const { mapToProperties, ...r } = x; return Object.keys(v).length ? { ...r, mapToProperties: v } : r })} />
         <details className="schemas"><summary>Schemas &amp; mock data{d.input_schema || d.output_schema ? ' •' : ''}</summary>
           <SchemaField label="Input schema" value={d.input_schema} onChange={v => onChange(x => { const { input_schema, ...r } = x; return v ? { ...r, input_schema: v } : r })} />
           <SchemaField label="Output schema" value={d.output_schema} onChange={v => onChange(x => { const { output_schema, ...r } = x; return v ? { ...r, output_schema: v } : r })} />

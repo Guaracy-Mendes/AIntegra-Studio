@@ -87,3 +87,37 @@ td.actions button+button{margin-left:6px}
 .react-flow__controls button{padding:4px;border:0;border-bottom:1px solid var(--line);border-radius:0;width:26px;height:26px;display:flex;align-items:center;justify-content:center}
 .react-flow__controls button svg{width:12px;height:12px;max-width:12px;max-height:12px;fill:#333}
 .wh button.x+button.x{margin-left:0}
+/* `${` suggestions */
+.reftext{position:relative;display:block}.reftext>input,.reftext>textarea{width:100%;box-sizing:border-box}
+.fld .reftext>input,.fld .reftext>textarea{margin-top:3px;font-weight:400}
+.refpop{position:absolute;left:0;top:100%;z-index:60;min-width:280px;max-width:min(520px,90vw);max-height:260px;overflow:auto;list-style:none;margin:2px 0 0;padding:4px;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px rgba(20,24,40,.16);font-weight:400}
+.refpop li{display:flex;justify-content:space-between;gap:12px;padding:4px 8px;border-radius:5px;cursor:pointer;font-size:12px}
+.refpop li.on,.refpop li:hover{background:#fff1e8}.refpop li code{background:none;padding:0}.refpop li .muted{white-space:nowrap}
+.refpop li.create{border-top:1px solid var(--line);margin-top:3px;justify-content:flex-start;color:var(--accent)}
+/* visual mapper */
+.win.mapper{width:880px;height:min(640px,calc(100vh - 90px))}
+.mapper .tabs{align-items:center;margin-top:0}.mp-src{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600}.mp-src select{max-width:300px;font-weight:400}
+.mp-help{margin:4px 0 8px;font-size:12px}.mp-paste textarea{margin:4px 0 8px}.mp-paste summary{cursor:pointer;font-size:12px}
+.mp{position:relative;display:grid;grid-template-columns:minmax(0,5fr) 90px minmax(0,7fr);min-height:260px;height:calc(100% - 120px)}
+.mp-col{border:1px solid var(--line);border-radius:8px;background:#fbfcfe;overflow:auto;padding:4px;min-height:0}
+.mp-col:first-child{grid-column:1}.mp-targets{grid-column:3;background:var(--panel)}
+.mp-lines{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+.mp-lines path{fill:none;stroke:#1c5fd4;stroke-width:1.5;opacity:.55}.mp-lines path.on{stroke:var(--accent);opacity:1;stroke-width:2.5}
+.mp-src-row{display:flex;align-items:center;gap:6px;padding:3px 8px;border-radius:5px;cursor:grab;font-size:12px;border:1px solid transparent}
+.mp-src-row:hover{background:#eef3fc}.mp-src-row.on{border-color:var(--accent);background:#fff1e8}
+.mp-name{font-weight:600;white-space:nowrap}.mp-name i{font-weight:400;color:var(--muted)}
+.mp-type{font:10px ui-monospace,monospace;color:var(--muted);border:1px solid var(--line);border-radius:3px;padding:0 3px}
+.mp-type.t-number{color:#1864ab}.mp-type.t-string{color:#2b8a3e}.mp-type.t-boolean{color:#862e9c}.mp-type.t-array,.mp-type.t-object{color:#a35a00}
+.mp-sample{margin-left:auto;color:var(--muted);font:11px ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:45%}
+.mp-tgt{padding:6px 8px;border:1px dashed transparent;border-radius:6px;margin-bottom:2px}.mp-tgt+.mp-tgt{border-top-color:var(--line);border-top-style:solid}
+.mp-tgt.armed{cursor:copy}.mp-tgt.armed:hover,.mp-tgt.over{border:1px dashed var(--accent);background:#fff8f3}
+.mp-tname{display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:3px}.mp-tname b{font-family:ui-monospace,Menlo,monospace;font-weight:600}
+.mp-acts{display:flex;gap:3px;margin-left:auto}.mp-acts button,.mp-linkbtn{font-size:11px;padding:0 6px}.mp-tname .x{margin-left:0;font-size:15px}
+.mp-linkbtn{border-color:var(--accent);color:var(--accent)}
+.mp-tgt input{width:100%;box-sizing:border-box;font:12px ui-monospace,Menlo,monospace}
+.mp-prev{display:block;font:11px ui-monospace,monospace;color:#2b8a3e;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.mp-prev.error{color:var(--bad)}
+.mp-add{display:flex;gap:6px;padding:6px 8px}.mp-add input{flex:1}
+/* connections */
+.connform{max-width:760px}.connform h3{margin-top:0}.connform .row input{flex:1}
+@media (max-width:760px){.mp{grid-template-columns:1fr;height:auto}.mp-lines{display:none}.mp-targets{grid-column:1}.grid2{grid-template-columns:1fr}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

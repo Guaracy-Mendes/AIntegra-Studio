@@ -363,7 +363,10 @@ async fn bridge_executes_a_single_agent_with_resolved_secrets() {
     let (st, out) = jsend(&c, reqwest::Method::POST, &url, json!({"config":{"mapping":{"who":"${body.name}","k":"${secret.tok}"}},"body":{"name":"ana"}})).await;
     assert_eq!(st, 200, "{out}");
     assert_eq!(out["body"], json!({"who":"ana","k":"••••••"})); // resolved, then masked
-    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/flow.decision/execute"), json!({})).await.0, 400);
+    // decisions and loops are evaluated for Camel routes; other control types run only in the engine
+    let (st, d) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/flow.decision/execute"), json!({"config":{"condition":"${body.go}"},"body":{"go":true}})).await;
+    assert_eq!((st, d["decision"].clone()), (200, json!(true)), "{d}");
+    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/flow.try/execute"), json!({})).await.0, 400);
     assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/nope/execute"), json!({})).await.0, 404);
     let (st, e) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/data.map/execute"), json!({"config":{}})).await;
     assert_eq!(st, 422, "{e}");
@@ -822,4 +825,165 @@ async fn validate_checks_an_unsaved_design_and_flags_unknown_references() {
     // an empty body validates the saved draft, which has no references
     let (_, v) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/validate"), json!({})).await;
     assert!(v["issues"].as_array().unwrap().iter().all(|i| i["node"] != "m"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_fill_task_settings_keep_secrets_masked_and_can_be_tested() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let port = base.rsplit(':').next().unwrap().to_string();
+    let (st, conn) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/connections"), json!({"name":"crm","kind":"generic","config":{"host":"127.0.0.1","port":port,"mapping":{"region":"eu"}},"secrets":{"mapping.token":"S3CRET-T0K"}})).await;
+    assert_eq!(st, 201, "{conn}");
+    assert_eq!(conn["secrets"]["mapping.token"], "••••••");
+    let id = conn["id"].as_str().unwrap().to_string();
+    // a task that names the connection gets its settings; the secret resolves at run time and is masked in the output
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"uses-crm","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"connection":"crm","mapping":{"n":"${body.n}"}}}],"edges":[["t","m"]]})).await;
+    let wf = w["summary"]["id"].as_str().unwrap().to_string();
+    let (_, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{wf}/run"), json!({"body":{"n":1}})).await;
+    assert_eq!(r["output"], json!({"n": 1, "region": "eu", "token": "••••••"}), "{r}");
+    // the bridge (Camel runtime) applies connections too
+    let (_, b) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/agents/data.map/execute"), json!({"body":{"n":2},"config":{"connection":"crm","mapping":{"n":"${body.n}"}}})).await;
+    assert_eq!(b["body"]["token"], "••••••", "{b}");
+    // listing shows who uses it; it cannot be deleted while in use
+    let l = jget(&c, &format!("{base}/v1/connections")).await;
+    assert_eq!(l["items"][0]["used_by"][0]["name"], "uses-crm");
+    assert_eq!(c.delete(format!("{base}/v1/connections/{id}")).send().await.unwrap().status().as_u16(), 409);
+    // an update that sends the mask keeps the stored secret
+    jsend(&c, reqwest::Method::PUT, &format!("{base}/v1/connections/{id}"), json!({"description":"CRM","secrets":{"mapping.token":"••••••"}})).await;
+    let (_, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{wf}/run"), json!({"body":{"n":3}})).await;
+    assert_eq!(r["output"]["token"], "••••••");
+    // test connection: TCP reachability for generic connections
+    let (_, t) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/connections/{id}/test"), json!({})).await;
+    assert_eq!(t["ok"], true, "{t}");
+    jsend(&c, reqwest::Method::PUT, &format!("{base}/v1/connections/{id}"), json!({"config":{"host":"127.0.0.1","port":1}})).await;
+    let (_, t) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/connections/{id}/test"), json!({})).await;
+    assert_eq!(t["ok"], false, "{t}");
+    // unknown connections are validation errors and block deploys
+    let (_, v) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{wf}/validate"), json!({"nodes":[{"id":"m","type":"data.map","config":{"connection":"nope"}}]})).await;
+    assert_eq!(v["valid"], false, "{v}");
+    // GitOps carries connections without their secret values
+    let snap = jget(&c, &format!("{base}/v1/gitops/export")).await;
+    assert_eq!(snap["connections"][0]["secrets"]["mapping.token"], Value::Null);
+    assert!(!snap.to_string().contains("S3CRET"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_execution_runs_again_from_the_failed_task() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"flaky","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.manual"},
+        {"id":"a","type":"data.map","config":{"mapping":{"n":"${body.n}"}}},
+        {"id":"b","type":"data.map","config":{"mapping":{"n":"${body.n}","ok":"${global.ready}"}}}],
+        "edges":[["t","a"],["a","b"]]})).await;
+    let wf = w["summary"]["id"].as_str().unwrap().to_string();
+    let (_, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{wf}/run"), json!({"body":{"n":7}})).await;
+    let ex = r["execution_id"].as_str().unwrap().to_string();
+    let e = jget(&c, &format!("{base}/v1/executions/{ex}")).await;
+    assert_eq!((e["status"].as_str(), e["resumable"].as_bool(), e["resumed_at"].as_str()), (Some("failed"), Some(true), Some("b")), "{e}");
+    let _ = r;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"name":"ready","value":true})).await;
+    let (st, x) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/executions/{ex}/resume"), json!({})).await;
+    assert_eq!((st, x["from_task"].as_str()), (202, Some("b")), "{x}");
+    let id2 = x["execution_id"].as_str().unwrap().to_string();
+    let mut done = Value::Null;
+    for _ in 0..50 { done = jget(&c, &format!("{base}/v1/executions/{id2}")).await; if done["status"] != "running" { break; } tokio::time::sleep(std::time::Duration::from_millis(30)).await; }
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["output"], json!({"n": 7, "ok": true}));
+    assert_eq!(done["trigger"], format!("resume:{ex}"));
+    let tasks = jget(&c, &format!("{base}/v1/executions/{id2}/tasks")).await;
+    assert_eq!(tasks["items"].as_array().unwrap().len(), 1, "only the failed task ran: {tasks}");
+    // a succeeded execution has nothing to continue
+    assert_eq!(jsend(&c, reqwest::Method::POST, &format!("{base}/v1/executions/{id2}/resume"), json!({})).await.0, 409);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_stream_etags_and_idempotency_keys() {
+    use futures::StreamExt;
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"ws","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"mapping":{"n":"${body.n}"}}}],"edges":[["t","m"]]})).await;
+    let id = w["summary"]["id"].as_str().unwrap().to_string();
+    let (_, r) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{id}/run"), json!({"body":{"n":1}})).await;
+    let ex = r["execution_id"].as_str().unwrap();
+    // WebSocket: replays the finished execution, then closes
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/v1/executions/{ex}/ws", base.replace("http://", "ws://"))).await.unwrap();
+    let mut kinds = vec![];
+    while let Some(Ok(m)) = ws.next().await {
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = m { kinds.push(serde_json::from_str::<Value>(&t).unwrap()["kind"].as_str().unwrap().to_string()); }
+    }
+    assert_eq!(kinds.first().map(String::as_str), Some("execution.started"));
+    assert_eq!(kinds.last().map(String::as_str), Some("execution.finished"));
+    // level filter
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/v1/executions/{ex}/ws?level=error", base.replace("http://", "ws://"))).await.unwrap();
+    let mut n = 0; while let Some(Ok(m)) = ws.next().await { if m.is_text() { n += 1; } }
+    assert_eq!(n, 0, "a successful run has no error events");
+
+    // ETag / If-None-Match / If-Match
+    let g = c.get(format!("{base}/v1/workflows/{id}")).send().await.unwrap();
+    let tag = g.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!(c.get(format!("{base}/v1/workflows/{id}")).header("if-none-match", &tag).send().await.unwrap().status().as_u16(), 304);
+    let doc = json!({"name":"ws","nodes":[{"id":"t","type":"trigger.manual"}]});
+    let ok = c.put(format!("{base}/v1/workflows/{id}")).header("if-match", &tag).json(&doc).send().await.unwrap();
+    assert_eq!(ok.status().as_u16(), 200);
+    let stale = c.put(format!("{base}/v1/workflows/{id}")).header("if-match", &tag).json(&doc).send().await.unwrap();
+    assert_eq!(stale.status().as_u16(), 412, "a save based on an old version is refused");
+
+    // Idempotency-Key: the same key returns the first answer instead of a second execution
+    let run = |k: &str| c.post(format!("{base}/v1/workflows/{id}/run")).header("idempotency-key", k).json(&json!({"body":{}})).send();
+    let a: Value = run("k-1").await.unwrap().json().await.unwrap();
+    let b: Value = run("k-1").await.unwrap().json().await.unwrap();
+    let other: Value = run("k-2").await.unwrap().json().await.unwrap();
+    assert_eq!(a["execution_id"], b["execution_id"]);
+    assert_ne!(a["execution_id"], other["execution_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mapper_samples_and_expression_preview() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"name":"api_key","secure":true,"value":"K3Y-VALUE"})).await;
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/variables"), json!({"name":"region","value":"eu"})).await;
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"mapper","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.manual"},{"id":"m","type":"data.map","config":{"mapping":{"sku":"${body.items[0].sku}"}}}],"edges":[["t","m"]]})).await;
+    let wf = w["summary"]["id"].as_str().unwrap().to_string();
+    jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{wf}/run"), json!({"body":{"items":[{"sku":"A-1","qty":"3"}]}})).await;
+    // the last run gives each task's input body and output, for the mapper's source tree
+    let s = jget(&c, &format!("{base}/v1/workflows/{wf}/samples")).await;
+    assert_eq!(s["nodes"]["m"]["input"]["items"][0]["sku"], "A-1", "{s}");
+    assert_eq!(s["nodes"]["m"]["output"], json!({"sku": "A-1"}), "{s}");
+    // preview: references, defaults, scripts and task outputs resolve against the sample; secrets stay masked
+    let (st, p) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/expressions/preview"), json!({"workflow_id": wf, "body": {"items":[{"sku":"A-1","qty":"3"}]},
+        "tasks": {"m": {"sku": "A-1"}}, "values": {"sku": "${body.items[0].sku}", "qty": "{{ Number(body.items[0].qty) }}", "missing": "${body.nope | 'n/a'}",
+        "region": "${global.region}", "key": "${secret.api_key}", "prev": "${task.m.output.sku}", "bad": "${body.nope}"}})).await;
+    assert_eq!(st, 200, "{p}");
+    let v = &p["values"];
+    assert_eq!((v["sku"]["value"].clone(), v["qty"]["value"].clone(), v["missing"]["value"].clone()), (json!("A-1"), json!(3), json!("n/a")), "{p}");
+    assert_eq!((v["region"]["value"].clone(), v["key"]["value"].clone(), v["prev"]["value"].clone()), (json!("eu"), json!("••••••"), json!("A-1")), "{p}");
+    assert!(v["bad"]["error"].is_string(), "{p}");
+    assert!(!p.to_string().contains("K3Y-VALUE"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_in_use_cannot_be_renamed() {
+    let base = serve(app(AppState::new())).await;
+    let c = reqwest::Client::new();
+    let (_, conn) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/connections"), json!({"name":"db","kind":"postgres","config":{},"secrets":{"url":"postgres://x"}})).await;
+    let id = conn["id"].as_str().unwrap().to_string();
+    let (st, _) = jsend(&c, reqwest::Method::PUT, &format!("{base}/v1/connections/{id}"), json!({"name":"db2"})).await;
+    assert_eq!(st, 200, "unused connections can be renamed");
+    let (_, w) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows"), json!({"name":"q","mode":"sync","nodes":[
+        {"id":"t","type":"trigger.manual"},{"id":"q","type":"db.postgres","config":{"connection":"db2","query":"select 1"}}],"edges":[["t","q"]]})).await;
+    // the connection provides the required `url`: the task is valid and can be published
+    let wf = w["summary"]["id"].as_str().unwrap().to_string();
+    let (_, v) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{wf}/validate"), json!({})).await;
+    assert_eq!(v["valid"], true, "{v}");
+    let (st, p) = jsend(&c, reqwest::Method::POST, &format!("{base}/v1/workflows/{wf}/publish"), json!({})).await;
+    assert_eq!(st, 201, "{p}");
+    let (st, e) = jsend(&c, reqwest::Method::PUT, &format!("{base}/v1/connections/{id}"), json!({"name":"db3"})).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (409, Some("IN_USE")), "{e}");
+    let (st, _) = jsend(&c, reqwest::Method::PUT, &format!("{base}/v1/connections/{id}"), json!({"name":"db2","description":"same name is fine"})).await;
+    assert_eq!(st, 200);
 }

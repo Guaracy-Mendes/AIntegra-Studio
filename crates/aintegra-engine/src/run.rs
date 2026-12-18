@@ -35,13 +35,26 @@ pub struct RunRequest {
     /// Resolved secret values by name (never persisted, masked everywhere).
     pub secrets: HashMap<String, String>,
     pub correlation_id: Option<String>,
+    /// Continue from a checkpoint (see `RunStore::checkpoint`) instead of starting at the trigger.
+    pub resume_from: Option<Value>,
 }
 
 impl RunRequest {
     pub fn new(workflow: Workflow, body: Value) -> Self {
         Self { workflow, version: 1, env: "dev".into(), trigger: "manual".into(), body, headers: Map::new(), use_mocks: false,
-               vars: json!({}), globals: json!({}), secrets: HashMap::new(), correlation_id: None }
+               vars: json!({}), globals: json!({}), secrets: HashMap::new(), correlation_id: None, resume_from: None }
     }
+}
+
+/// Saved after the trigger and after every top-level task: where to continue and with what. Kept for failed and
+/// cancelled executions (re-run from the failed task) and for running ones (crash recovery); dropped on success.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    next: Option<String>,
+    env: Envelope,
+    #[serde(default)] props: Map<String, Value>,
+    #[serde(default)] outputs: Map<String, Value>,
+    #[serde(default)] response: Option<(Value, Value)>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,7 +109,13 @@ struct State {
     masker: Arc<RwLock<Masker>>,
     response: Mutex<Option<(Value, Value)>>,
     started: Instant,
+    /// Milliseconds already spent before this process took over (resumed executions).
+    base_ms: u64,
     cancel: watch::Receiver<bool>,
+}
+
+impl State {
+    fn elapsed_ms(&self) -> u64 { self.base_ms + self.started.elapsed().as_millis() as u64 }
 }
 
 /// Position inside the tree: parent task run, loop iteration and scope variables.
@@ -115,7 +134,8 @@ type Res = Result<Envelope, ErrorShape>;
 
 fn shape(code: &str, msg: impl Into<String>, task: &str) -> ErrorShape { AgentError::new(code, msg).into_shape(Some(task.to_string())) }
 
-fn truthy(v: &Value) -> bool {
+/// The truth rule used by decisions and loop conditions: empty, zero, `false`, `no` and `null` are false.
+pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b, Value::Null => false,
         Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
@@ -172,45 +192,81 @@ impl Engine {
     /// Executions currently in flight.
     pub fn running(&self) -> usize { self.cancels.lock().unwrap().len() }
 
-    pub fn start(&self, req: RunRequest) -> Started {
-        let exec_id = new_id("exec");
+    pub fn start(&self, req: RunRequest) -> Started { self.start_with(req, None) }
+
+    /// Continue an execution that was interrupted (server crash or restart) under its own id, from `req.resume_from`.
+    pub fn resume(&self, execution_id: &str, req: RunRequest) -> Started { self.start_with(req, Some(execution_id.to_string())) }
+
+    fn start_with(&self, req: RunRequest, existing: Option<String>) -> Started {
+        let exec_id = existing.clone().unwrap_or_else(|| new_id("exec"));
         let (tx, rx) = watch::channel(false);
         self.cancels.lock().unwrap().insert(exec_id.clone(), tx);
         let mut masker = Masker::new();
         masker.extend(req.secrets.values().cloned());
-        let corr = req.correlation_id.clone().unwrap_or_else(|| new_id("corr"));
-        let exe = Execution {
-            id: exec_id.clone(), workflow_id: req.workflow.id.clone(), workflow_name: req.workflow.name.clone(), version: req.version, env: req.env.clone(),
-            trigger: req.trigger.clone(), status: ExecStatus::Running,
-            mode: match req.workflow.mode { crate::model::Mode::Sync => "sync", _ => "async" }.into(),
-            correlation_id: corr.clone(), uses_mocks: req.use_mocks, started_at: Utc::now(), ended_at: None, duration_ms: None,
-            input: masker.mask_value(&req.body), output: None, error: None,
+        let (corr, base_ms, name) = match existing.as_ref().and_then(|id| self.store.get_exec(id)) {
+            Some(prev) => {
+                self.store.update_exec(&exec_id, |e| { e.status = ExecStatus::Running; e.ended_at = None; e.duration_ms = None; e.output = None; e.error = None; });
+                self.hub.reopen(&exec_id);
+                (prev.correlation_id.clone(), (Utc::now() - prev.started_at).num_milliseconds().max(0) as u64, prev.workflow_name)
+            }
+            None => {
+                let corr = req.correlation_id.clone().unwrap_or_else(|| new_id("corr"));
+                let exe = Execution {
+                    id: exec_id.clone(), workflow_id: req.workflow.id.clone(), workflow_name: req.workflow.name.clone(), version: req.version, env: req.env.clone(),
+                    trigger: req.trigger.clone(), status: ExecStatus::Running,
+                    mode: match req.workflow.mode { crate::model::Mode::Sync => "sync", _ => "async" }.into(),
+                    correlation_id: corr.clone(), uses_mocks: req.use_mocks, started_at: Utc::now(), ended_at: None, duration_ms: None,
+                    input: masker.mask_value(&req.body), output: None, error: None,
+                };
+                self.store.put_exec(exe.clone());
+                (corr, 0, exe.workflow_name)
+            }
         };
-        self.store.put_exec(exe.clone());
-        self.hub.publish_exec(json!({"id": exec_id, "status": "running", "workflow": exe.workflow_name}));
+        self.hub.publish_exec(json!({"id": exec_id, "status": "running", "workflow": name}));
         let me = self.clone();
         let id2 = exec_id.clone();
-        let handle = tokio::spawn(async move { me.drive(id2, req, masker, corr, rx).await });
+        let handle = tokio::spawn(async move { me.drive(id2, req, masker, corr, rx, base_ms).await });
         Started { execution_id: exec_id, handle }
     }
 
-    async fn drive(self, exec_id: String, req: RunRequest, masker: Masker, corr: String, cancel: watch::Receiver<bool>) -> ExecutionOutcome {
+    /// Saves where the top-level walk stands, so the execution can continue from here after a crash or a failure.
+    fn checkpoint(&self, st: &State, next: Option<String>, env: &Envelope) {
+        let cp = Checkpoint { next, env: env.clone(), props: st.props.lock().unwrap().clone(), outputs: st.outputs.lock().unwrap().clone(), response: st.response.lock().unwrap().clone() };
+        if let Ok(v) = serde_json::to_value(&cp) { self.store.save_checkpoint(&st.exec_id, v); }
+    }
+
+    async fn drive(self, exec_id: String, req: RunRequest, masker: Masker, corr: String, cancel: watch::Receiver<bool>, base_ms: u64) -> ExecutionOutcome {
         let edges = req.workflow.scoped_edges();
         let secrets: Map<String, Value> = req.secrets.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+        let cp: Option<Checkpoint> = req.resume_from.as_ref().and_then(|v| serde_json::from_value(v.clone()).ok());
+        let (props, outputs, response) = match &cp {
+            Some(c) => (c.props.clone(), c.outputs.clone(), c.response.clone()),
+            None => (req.workflow.properties.clone(), Map::new(), None),
+        };
         let st = Arc::new(State {
             exec_id: exec_id.clone(), env_name: req.env.clone(), edges, use_mocks: req.use_mocks, vars: req.vars.clone(), globals: req.globals.clone(), secrets: Value::Object(secrets),
-            headers: Value::Object(req.headers.clone()), props: Mutex::new(req.workflow.properties.clone()), outputs: Mutex::new(Map::new()),
-            masker: Arc::new(RwLock::new(masker)), response: Mutex::new(None), started: Instant::now(), cancel, wf: req.workflow.clone(),
+            headers: Value::Object(req.headers.clone()), props: Mutex::new(props), outputs: Mutex::new(outputs),
+            masker: Arc::new(RwLock::new(masker)), response: Mutex::new(response), started: Instant::now(), base_ms, cancel, wf: req.workflow.clone(),
         });
-        self.hub.append(&exec_id, None, None, Level::Info, EventKind::ExecutionStarted,
-            json!({"workflow": req.workflow.name, "version": req.version, "trigger": req.trigger, "env": req.env, "mocks": req.use_mocks}));
-        let mut input = Envelope::new(&exec_id, req.body.clone());
-        input.correlation_id = Some(corr);
-        input.headers = req.headers.clone();
-        input.properties = req.workflow.properties.clone();
         let root = req.workflow.root_scope();
-        let result = match st.wf.entry(&root, &st.edges) {
+        let (input, start) = match cp {
+            Some(c) => { let mut e = c.env; e.execution_id = exec_id.clone(); (e, c.next) }
+            None => {
+                let mut input = Envelope::new(&exec_id, req.body.clone());
+                input.correlation_id = Some(corr);
+                input.headers = req.headers.clone();
+                input.properties = req.workflow.properties.clone();
+                (input, st.wf.entry(&root, &st.edges))
+            }
+        };
+        let resumed = req.resume_from.is_some();
+        self.hub.append(&exec_id, None, None, Level::Info, EventKind::ExecutionStarted,
+            json!({"workflow": req.workflow.name, "version": req.version, "trigger": req.trigger, "env": req.env, "mocks": req.use_mocks, "resumed_at": if resumed { json!(start) } else { Value::Null }}));
+        self.checkpoint(&st, start.clone(), &input);
+        let result = match start {
             Some(entry) => self.clone().walk(st.clone(), root, Some(entry), input, Cx { scope: json!({}), ..Default::default() }).await,
+            // everything had already run when the checkpoint was taken
+            None if resumed => Ok(input),
             None => Err(shape("NO_ENTRY", "workflow has no entry node", "")),
         };
         let cancelled = *st.cancel.borrow();
@@ -222,7 +278,8 @@ impl Engine {
         let resp = st.response.lock().unwrap().clone();
         let (output, http) = match resp { Some((b, h)) => (b, Some(h)), None => (final_body, None) };
         let output = st.masker.read().unwrap().mask_value(&output);
-        let dur = st.started.elapsed().as_millis() as u64;
+        let dur = st.elapsed_ms();
+        if status == ExecStatus::Succeeded { self.store.drop_checkpoint(&exec_id); }
         let st_name = match status { ExecStatus::Succeeded => "succeeded", ExecStatus::Failed => "failed", _ => "cancelled" };
         self.hub.append(&exec_id, None, None, if err.is_some() { Level::Error } else { Level::Info }, EventKind::ExecutionFinished,
             json!({"status": st_name, "duration_ms": dur, "error": err}));
@@ -251,6 +308,7 @@ impl Engine {
                     }
                     None => outgoing.first().map(|e| e.to.clone()),
                 };
+                if cx.parent.is_none() { self.checkpoint(&st, cur.clone(), &env); }
             }
             Ok(env)
         })
@@ -292,7 +350,7 @@ impl Engine {
     async fn run_node(self, st: Arc<State>, node: &Node, env: Envelope, cx: Cx) -> Result<(Envelope, Option<bool>), ErrorShape> {
         if *st.cancel.borrow() { return Err(shape("CANCELLED", "execution cancelled", &node.id)); }
         let run_id = new_id("run");
-        let offset = st.started.elapsed().as_millis() as u64;
+        let offset = st.elapsed_ms();
         let t0 = Instant::now();
         self.store.put_task(TaskRun {
             id: run_id.clone(), execution_id: st.exec_id.clone(), parent_id: cx.parent.clone(), node_id: node.id.clone(),

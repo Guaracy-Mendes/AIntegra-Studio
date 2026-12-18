@@ -77,14 +77,26 @@ function Detail({ id }: { id: string }) {
   const shown = sel ? visible.filter(e => e.task_run_id === sel) : visible
   const cancel = () => api.post(`/v1/executions/${id}/cancel`)
   const rerun = async () => { const r = await api.post(`/v1/executions/${id}/rerun`); go('executions/' + r.execution_id) }
+  const [actErr, setActErr] = useState('')
+  const resume = async () => {
+    setActErr('')
+    try { const r = await api.post(`/v1/executions/${id}/resume`); go('executions/' + r.execution_id) } catch (e: any) { setActErr(e.message) }
+  }
+  const origin = (() => { // the execution this one continues or repeats
+    for (const p of ['subflow:', 'resume:']) if (ex?.trigger.startsWith(p)) return { kind: p.slice(0, -1), id: ex.trigger.slice(p.length) }
+    return null
+  })()
 
   if (!ex) return <p className="muted">Loading…</p>
   return (
     <div>
       <div className="row"><h2>{ex.workflow_name}</h2><span className={'badge ' + ex.status}>{ex.status}</span><span className="muted">v{ex.version} · {ex.env} · {ex.trigger}</span>
-        <span className="grow" />{ex.status === 'running' ? <button className="danger" onClick={cancel}>Cancel</button> : <button onClick={rerun}>Run again with the same input</button>}</div>
+        <span className="grow" />{ex.status === 'running' ? <button className="danger" onClick={cancel}>Cancel</button> : <>
+          {ex.resumable && <button className="primary" onClick={resume} title={`Continue from task ${ex.resumed_at}, keeping the results of the tasks before it`}>Run again from the failed task</button>}
+          <button onClick={rerun}>Run again with the same input</button></>}</div>
+      {actErr && <p className="error">{actErr}</p>}
       {ex.error && <ErrorView e={ex.error} />}
-      {ex.trigger.startsWith('subflow:') && <p className="muted">Called by <a href={`#/executions/${ex.trigger.slice(8)}`}>execution {ex.trigger.slice(8, 16)}</a></p>}
+      {origin && <p className="muted">{origin.kind === 'subflow' ? 'Called by' : 'Continues'} <a href={`#/executions/${origin.id}`}>execution {origin.id.slice(0, 12)}</a></p>}
       <div className="row play">
         <button onClick={() => { if (at == null || at >= total) setAt(0); setPlaying(p => !p) }}>{playing ? 'Pause' : 'Replay'}</button>
         <input type="range" min={0} max={total} step={1} value={at ?? total} onChange={e => { setPlaying(false); setAt(+e.target.value) }} />

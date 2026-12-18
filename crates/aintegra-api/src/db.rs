@@ -25,6 +25,22 @@ pub struct Variable {
     #[serde(default)] pub updated_at: Option<DateTime<Utc>>,
 }
 
+/// Reusable endpoint and credentials for a connector (BE-95). Tasks use it with `connection: "<name>"`:
+/// `config` fills in task settings the task leaves out, and each `secrets` entry (a key or a dotted path such as
+/// `headers.Authorization`) reaches the task as a masked `${secret.…}` value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Connection {
+    #[serde(default)] pub id: String,
+    pub name: String,
+    /// postgres, mysql, jdbc, mongodb, redis, rabbitmq, kafka, http, sftp, ftp, smtp, ldap, jms, smpp, llm, aws or generic.
+    #[serde(default = "generic")] pub kind: String,
+    #[serde(default)] pub description: String,
+    #[serde(default)] pub config: Map<String, Value>,
+    #[serde(default)] pub secrets: Map<String, Value>,
+    #[serde(default)] pub updated_at: Option<DateTime<Utc>>,
+}
+fn generic() -> String { "generic".into() }
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Deployment { pub id: String, pub workflow_id: String, pub version: u32, pub env: String, pub status: String, pub deployed_at: DateTime<Utc>, pub route_bundle_hash: String }
 
@@ -44,6 +60,8 @@ pub trait MetaStore: Send + Sync {
     fn deployments(&self, d: &[Deployment]);
     fn audit(&self, a: &Audit);
     fn catalog(&self, id: &str, v: &CatVersion);
+    fn connection(&self, _c: &Connection) {}
+    fn connection_deleted(&self, _id: &str) {}
 }
 
 #[derive(Default)]
@@ -53,6 +71,7 @@ pub struct Inner {
     pub order: Vec<String>,
     pub workflows: HashMap<String, WorkflowRec>,
     pub variables: Vec<Variable>,
+    pub connections: Vec<Connection>,
     pub deployments: Vec<Deployment>,
     pub audit: Vec<Audit>,
 }

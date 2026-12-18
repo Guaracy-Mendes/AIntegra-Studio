@@ -83,13 +83,16 @@ impl Agent for AiAgent {
         if let Some(s) = ctx.cfg_str("system") { msgs.push(json!({"role":"system","content":s})); }
         msgs.push(json!({"role":"user","content": format!("{}\n\nInput:\n{}", ctx.require_str("goal")?, input.body)}));
         let url = format!("{}/chat/completions", base(ctx));
-        let (mut steps, mut usage) = (vec![], Value::Null);
+        // token usage summed over every step, so the reported cost covers the whole run
+        let (mut steps, mut usage) = (vec![], json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}));
         for step in 1..=max_steps {
             let mut req = json!({"model": ctx.require_str("model")?, "messages": msgs, "temperature": ctx.config.get("temperature").cloned().unwrap_or(json!(0.2)), "stream": false});
             if !fn_defs.is_empty() { req["tools"] = json!(fn_defs); }
             ctx.info(format!("step {step}: asking {}", req["model"]));
             let out = crate::http::call(&crate::http::client(), "POST", &url, Some(&headers(ctx)), None, Some(&req), 120_000).await?;
-            usage = out["body"]["usage"].clone();
+            for k in ["prompt_tokens", "completion_tokens", "total_tokens"] {
+                usage[k] = json!(usage[k].as_u64().unwrap_or(0) + out["body"]["usage"][k].as_u64().unwrap_or(0));
+            }
             let msg = out["body"]["choices"][0]["message"].clone();
             let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
             if calls.is_empty() {
